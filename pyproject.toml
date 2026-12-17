@@ -11,7 +11,10 @@ requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [{ name = "Nils Harmening" }]
-dependencies = ["numpy", "scipy", "nibabel>=5.3", "trimesh>=4.6"]
+dependencies = ["numpy", "scipy", "nibabel>=5.3", "scikit-image"]
+
+[project.scripts]
+mrisegmentation-freesurfer = "mrisegmentation.freesurfer.__main__:main"
 
 [project.optional-dependencies]
 workflow = ["snakemake>=8"]

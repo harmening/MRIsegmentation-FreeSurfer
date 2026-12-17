@@ -1,0 +1,10 @@
+# Runtime of the Python rules; the package itself comes from src/ through PYTHONPATH.
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python>=3.11
+  - numpy
+  - scipy
+  - nibabel>=5.3
+  - scikit-image

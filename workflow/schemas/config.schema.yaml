@@ -1,0 +1,67 @@
+$schema: "https://json-schema.org/draft/2020-12/schema"
+description: Settings of the development workflow (config/config.yaml).
+$defs:
+  interval:
+    type: array
+    items:
+      type: number
+    minItems: 2
+    maxItems: 2
+type: object
+properties:
+  subjects_dir:
+    description: FreeSurfer subject directories, one per sample
+    type: string
+  results_dir:
+    description: files of the head model go to <results_dir>/<sample>/
+    type: string
+  atlas_dir:
+    description: downloaded atlas files
+    type: string
+  atlas:
+    enum: [Schaefer17_600]
+  brain_surface:
+    enum: [pial, mid, white]
+  cortex_vertices:
+    type: integer
+    minimum: 2000
+    multipleOf: 2
+  scalp_vertices:
+    type: integer
+    minimum: 1000
+  threads:
+    description: threads of recon-all
+    type: integer
+    minimum: 1
+  samseg_threads:
+    description: threads of SAMSEG; one gives a repeatable result
+    type: integer
+    minimum: 1
+  samples:
+    type: object
+    propertyNames:
+      pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+    additionalProperties:
+      type: object
+      properties:
+        t1:
+          description: native T1, the input of recon-all
+          type: string
+        erase:
+          description: boxes in world mm set to zero in the T1 before SAMSEG
+          type: array
+          items:
+            type: object
+            properties:
+              x:
+                $ref: "#/$defs/interval"
+              y:
+                $ref: "#/$defs/interval"
+              z:
+                $ref: "#/$defs/interval"
+            required: [x, y, z]
+            additionalProperties: false
+      required: [t1]
+      additionalProperties: false
+required: [subjects_dir, results_dir, atlas_dir, atlas, brain_surface, cortex_vertices,
+  scalp_vertices, threads, samseg_threads, samples]

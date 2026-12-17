@@ -1,0 +1,40 @@
+"""Development workflow of the FreeSurfer path: T1 to the files of a head model.
+
+    snakemake -n -p --configfile <config>   # dry run
+    snakemake --cores 4 --configfile <config>
+
+Every rule names in its docstring the image that runs it in production: the
+official FreeSurfer image for FreeSurfer programs, the package's own image for
+the Python steps. Here all rules run in the local environment.
+"""
+
+import os
+import re
+
+from snakemake.utils import min_version, validate
+
+min_version("8.0")
+
+
+configfile: os.path.join(workflow.basedir, "..", "config", "config.yaml")
+
+
+validate(config, os.path.join(workflow.basedir, "schemas", "config.schema.yaml"))
+
+include: "rules/common.smk"
+
+
+wildcard_constraints:
+    sample="|".join(map(re.escape, SAMPLES)) or "no_samples",
+
+
+localrules:
+    all,
+
+
+rule all:
+    input:
+        [path for sample in SAMPLES for path in contract(sample)],
+
+
+include: "rules/freesurfer.smk"

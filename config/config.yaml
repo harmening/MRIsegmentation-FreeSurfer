@@ -1,0 +1,26 @@
+# Settings of the development workflow (workflow/Snakefile). Runs on real data pass
+# their own file with --configfile.
+#
+# samples:
+#   sub01:
+#     t1: /data/sub01/T1.nii      # native T1, the input of recon-all
+#     erase:                      # optional boxes in world mm, zeroed before SAMSEG
+#       - {x: [-90, -60], y: [-10, 12], z: [103, 108]}
+
+# FreeSurfer subject directories: <subjects_dir>/<sample>
+subjects_dir: subjects
+# Per sample: <results_dir>/<sample>/ holds the files of the head model
+results_dir: results
+# Downloaded atlas files
+atlas_dir: atlas
+atlas: Schaefer17_600
+# Surface written as mask_brain.obj: pial | mid | white
+brain_surface: mid
+# Cortex vertices of both hemispheres; approximate scalp vertices
+cortex_vertices: 25000
+scalp_vertices: 15000
+# Threads of recon-all
+threads: 4
+# Threads of SAMSEG; with one thread its result is repeatable
+samseg_threads: 1
+samples: {}

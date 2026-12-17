@@ -8,3 +8,4 @@ dist/
 *.egg-info/
 results/
 *.swp
+.DS_Store
