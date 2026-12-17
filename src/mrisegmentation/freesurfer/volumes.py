@@ -19,6 +19,8 @@ TISSUES = ("air", "skin", "bone", "csf", "gray", "white")
 SPACING_TOLERANCE = 1e-6
 # Output voxels per block of the label transfer.
 TRANSFER_BLOCK = 1 << 20
+# Source coordinates within this many voxels outside the source lie on its edge.
+EDGE_TOLERANCE = 1e-3
 
 
 @dataclass(frozen=True)
@@ -79,9 +81,18 @@ def output_grid(native: Grid, spacing: float = 1.0) -> Grid:
 
 
 def source_coordinates(target: Grid, source: Grid, ijk: np.ndarray) -> np.ndarray:
-    """Voxel coordinates in ``source`` of the voxels ``ijk`` of ``target``, shape (N, 3)."""
+    """Voxel coordinates in ``source`` of the voxels ``ijk`` of ``target``, shape (N, 3).
+
+    Coordinates up to ``EDGE_TOLERANCE`` voxels outside the index range of
+    ``source`` are moved onto its first or last voxel, so that a target voxel on
+    the edge of the source's field of view samples the edge slice rather than the
+    outside.
+    """
     mapping = np.linalg.solve(source.affine, target.affine)
-    return ijk @ mapping[:3, :3].T + mapping[:3, 3]
+    coords = ijk @ mapping[:3, :3].T + mapping[:3, 3]
+    last = np.array(source.shape, dtype=float) - 1
+    coords = np.where((coords < 0) & (coords >= -EDGE_TOLERANCE), 0.0, coords)
+    return np.where((coords > last) & (coords <= last + EDGE_TOLERANCE), last, coords)
 
 
 def grid_indices(grid: Grid, start: int, stop: int) -> np.ndarray:

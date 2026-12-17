@@ -52,9 +52,9 @@ charm-combined atlas labels arteries (902) and veins (914) separately; both are
 mapped to CSF.
 
 If the field of view of the scan ends above the chin (the lower face cut off),
-SAMSEG labels the lowest slices of the image as background, with either atlas. The
-head then has no lower face: the head mask and the scalp surface end some slices
-above the bottom of the image.
+SAMSEG labels only part of the head in the lowest slices of the image, with either
+atlas. The head mask and the scalp surface then taper towards the bottom of the
+image, and the lower face is missing.
 
 ## Development workflow
 

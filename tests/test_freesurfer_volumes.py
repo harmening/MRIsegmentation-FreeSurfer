@@ -309,3 +309,20 @@ def test_atlas_names_of_the_command_line():
     from mrisegmentation.freesurfer.__main__ import SAMSEG_ATLAS_NAMES
 
     assert tuple(volumes.SAMSEG_ATLASES) == SAMSEG_ATLAS_NAMES
+
+
+@pytest.mark.parametrize("edge", ["first", "last"])
+@pytest.mark.parametrize("distance, edge_kept", [(5e-4, True), (2e-3, False)])
+def test_resample_keeps_edge_slices_within_tolerance(edge, distance, edge_kept):
+    """Slices of constant value 1..4 along k (analytic values). A target grid moved by
+    ``distance`` voxels along k puts its first or last slice that far outside the
+    source: within EDGE_TOLERANCE it samples the source's edge slice, beyond it the
+    outside (zero)."""
+    source = volumes.Grid((4, 4, 4), np.eye(4))
+    data = np.broadcast_to(np.arange(1.0, 5.0), (4, 4, 4))
+    affine = np.eye(4)
+    affine[2, 3] = -distance if edge == "first" else distance
+    out = volumes.resample_image(data, source, volumes.Grid((4, 4, 4), affine))
+    k = 0 if edge == "first" else 3
+    expected = data[0, 0, k] if edge_kept else 0.0
+    assert np.allclose(out[..., k], expected, rtol=0, atol=1e-6)
