@@ -23,4 +23,6 @@ scalp_vertices: 15000
 threads: 4
 # Threads of SAMSEG; with one thread its result is repeatable
 samseg_threads: 1
+# SAMSEG atlas: charm-combined (samseg+cc+pons+verm+charm+wmcrowns) | default (SAMSEG's own)
+samseg_atlas: charm-combined
 samples: {}

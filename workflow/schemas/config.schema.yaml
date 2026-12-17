@@ -37,6 +37,9 @@ properties:
     description: threads of SAMSEG; one gives a repeatable result
     type: integer
     minimum: 1
+  samseg_atlas:
+    description: SAMSEG atlas; charm-combined is samseg+cc+pons+verm+charm+wmcrowns, default is SAMSEG's own
+    enum: [charm-combined, default]
   samples:
     type: object
     propertyNames:
@@ -64,4 +67,4 @@ properties:
       required: [t1]
       additionalProperties: false
 required: [subjects_dir, results_dir, atlas_dir, atlas, brain_surface, cortex_vertices,
-  scalp_vertices, threads, samseg_threads, samples]
+  scalp_vertices, threads, samseg_threads, samseg_atlas, samples]

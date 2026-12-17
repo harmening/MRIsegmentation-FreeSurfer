@@ -51,7 +51,8 @@ rule grid:
 
 
 rule samseg:
-    """FreeSurfer image: SAMSEG on the T1 on the output grid.
+    """FreeSurfer image: SAMSEG on the T1 on the output grid, with the atlas of
+    ``samseg_atlas``.
 
     The OpenMP and linear algebra thread counts are set to the rule's threads, so
     the segmentation does not depend on the executor's environment.
@@ -64,6 +65,7 @@ rule samseg:
         os.path.join(LOG_DIR, "samseg.log"),
     params:
         folder=folder_of,
+        atlas=samseg_atlas_argument(),
     threads: config["samseg_threads"]
     container:
         FREESURFER_IMAGE
@@ -71,7 +73,7 @@ rule samseg:
         "OMP_NUM_THREADS={threads} GOTO_NUM_THREADS={threads} OPENBLAS_NUM_THREADS={threads}"
         " MKL_NUM_THREADS={threads} VECLIB_MAXIMUM_THREADS={threads}"
         " NUMEXPR_NUM_THREADS={threads}"
-        " run_samseg -i {input} -o {params.folder} --threads {threads} > {log} 2>&1"
+        " run_samseg -i {input} -o {params.folder} --threads {threads}{params.atlas} > {log} 2>&1"
 
 
 rule masks:
@@ -88,11 +90,13 @@ rule masks:
         out_dir=folder_of,
         cli=CLI,
         subject=subject_dir,
+        atlas=config["samseg_atlas"],
     container:
         PACKAGE_IMAGE
     shell:
         "{params.cli} masks --subject-dir {params.subject} --samseg {input.samseg}"
-        " --grid {input.grid} --out-dir {params.out_dir} > {log} 2>&1"
+        " --samseg-atlas {params.atlas} --grid {input.grid} --out-dir {params.out_dir}"
+        " > {log} 2>&1"
 
 
 rule surfaces:

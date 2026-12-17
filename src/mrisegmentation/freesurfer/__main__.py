@@ -12,6 +12,7 @@ import nibabel as nib
 import numpy as np
 
 BRAIN_SURFACES = ("pial", "mid", "white")
+SAMSEG_ATLAS_NAMES = ("charm-combined", "default")
 
 
 def parse_box(text: str) -> dict[str, list[float]]:
@@ -52,14 +53,26 @@ def run_masks(args: argparse.Namespace) -> None:
     ):
         raise ValueError(f"{args.samseg} is not on the grid of {args.grid}.")
     samseg = np.asarray(samseg_image.dataobj).astype(np.int32)
-    codes, stats = volumes.tissue_volume(brain, samseg, fill_slices=not args.no_slice_fill)
+    table, _ = volumes.SAMSEG_ATLASES[args.samseg_atlas]
+    codes, stats = volumes.tissue_volume(
+        brain, samseg, fill_slices=not args.no_slice_fill, samseg_table=table
+    )
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     for code, tissue in enumerate(volumes.TISSUES, start=1):
         image = volumes.nifti((codes == code).astype(np.uint8), grid)
         nib.save(image, mask_path(out, tissue))
         stats.setdefault("voxels", {})[tissue] = int(np.sum(codes == code))
-    print(json.dumps({"ribbon": ribbon_stats, "transfer": transfer_stats, **stats}))
+    print(
+        json.dumps(
+            {
+                "samseg_atlas": args.samseg_atlas,
+                "ribbon": ribbon_stats,
+                "transfer": transfer_stats,
+                **stats,
+            }
+        )
+    )
 
 
 def run_surfaces(args: argparse.Namespace) -> None:
@@ -195,6 +208,12 @@ def build_parser() -> argparse.ArgumentParser:
     masks.add_argument("--subject-dir", required=True, help="FreeSurfer subject directory")
     masks.add_argument("--samseg", required=True, help="SAMSEG seg.mgz on the output grid")
     masks.add_argument("--grid", required=True, help="image on the output grid (grid step)")
+    masks.add_argument(
+        "--samseg-atlas",
+        choices=SAMSEG_ATLAS_NAMES,
+        default="charm-combined",
+        help="SAMSEG atlas that made --samseg (its label table)",
+    )
     masks.add_argument("--out-dir", required=True, help="folder of mask_<tissue>.nii")
     masks.add_argument(
         "--no-slice-fill", action="store_true", help="fill only 3-D cavities of the head mask"

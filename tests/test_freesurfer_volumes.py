@@ -196,7 +196,7 @@ def test_tissue_volume_precedence_air_and_head():
     brain = np.zeros(shape, np.int32)
     brain[radius < 10] = 41
     brain[radius < 6] = 2
-    codes, stats = volumes.tissue_volume(brain, samseg)
+    codes, stats = volumes.tissue_volume(brain, samseg, samseg_table=volumes.SAMSEG_TISSUE)
     code = volumes.TISSUE_CODE
     assert np.all(codes[radius < 6] == code["white"])
     assert np.all(codes[(radius >= 6) & (radius < 10)] == code["white"])
@@ -208,9 +208,13 @@ def test_tissue_volume_precedence_air_and_head():
         np.sum((radius < 10) & (radius >= 9))
     )
     with pytest.raises(ValueError, match="aseg: labels without a tissue: \\[24\\]"):
-        volumes.tissue_volume(np.where(brain == 41, 24, brain), samseg)
+        volumes.tissue_volume(
+            np.where(brain == 41, 24, brain), samseg, samseg_table=volumes.SAMSEG_TISSUE
+        )
     with pytest.raises(ValueError, match="SAMSEG: labels without a tissue"):
-        volumes.tissue_volume(brain, np.where(samseg == 258, 999, samseg))
+        volumes.tissue_volume(
+            brain, np.where(samseg == 258, 999, samseg), samseg_table=volumes.SAMSEG_TISSUE
+        )
 
 
 def test_slice_fill_off_leaves_open_tunnel():
@@ -220,3 +224,88 @@ def test_slice_fill_off_leaves_open_tunnel():
     mask[14:16, 14:16, :] = False
     assert not volumes.fill_holes(mask, in_slices=False)[15, 15, 15]
     assert volumes.fill_holes(mask, in_slices=True)[15, 15, 15]
+
+
+def charm_combined_atlas_labels():
+    """Labels of the charm-combined atlas: the first column of its
+    compressionLookupTable.txt (FreeSurfer 8.2.0,
+    average/samseg/samseg+cc+pons+verm+charm+wmcrowns), copied here."""
+    return {
+        0, 911, 907, 915, 24, 914, 126, 902, 916, 262, 909, 16, 8, 47, 15, 46, 7, 908,
+        259, 42, 3, 184, 66, 267, 34, 41, 2, 183, 930, 77, 63, 54, 53, 18, 31, 44, 17,
+        5, 60, 85, 28, 11300, 14, 12300, 26, 12, 58, 51, 30, 62, 11, 13, 52, 50, 10,
+        49, 43, 192, 4, 80,
+    }  # fmt: skip
+
+
+def test_charm_combined_table_covers_the_atlas():
+    assert set(volumes.SAMSEG_CHARM_COMBINED_TISSUE) == charm_combined_atlas_labels()
+
+
+def test_charm_combined_table_against_default_collapse():
+    """The atlas's README collapses each new label to a default-atlas label
+    (mri_binarize --replaceonly); every collapsed label keeps the default table's
+    tissue, except the sinus (collapsed to 0, here air) and the artery (collapsed to
+    soft tissue, here CSF like the vein)."""
+    collapse = {
+        34: 2, 66: 41, 126: 16, 183: 8, 184: 47, 192: 2, 262: 0, 267: 16, 902: 258,
+        907: 258, 908: 258, 909: 258, 911: 258, 914: 24, 915: 165, 916: 165, 930: 258,
+        11300: 3, 12300: 42,
+    }  # fmt: skip
+    charm = volumes.SAMSEG_CHARM_COMBINED_TISSUE
+    default = volumes.SAMSEG_TISSUE
+    for label, tissue in charm.items():
+        old = collapse.get(label, label)
+        if label == 262:
+            assert tissue == "air"
+        elif label == 902:
+            assert tissue == "csf"
+        else:
+            assert tissue == default[old], label
+
+
+def test_tissue_volume_with_charm_combined_table():
+    """Phantom of the charm-combined labels: skin, cortical and cancellous bone, a
+    sinus cavity inside the bone, a vein and an artery in the CSF, a brain inside; the
+    charm-combined table is the default."""
+    shape = (40, 40, 40)
+    world = np.indices(shape).transpose(1, 2, 3, 0) - 19.5
+    radius = np.linalg.norm(world, axis=-1)
+    samseg = np.zeros(shape, np.int32)
+    samseg[radius < 18] = 911
+    samseg[radius < 16] = 907
+    samseg[radius < 14] = 915
+    samseg[radius < 13] = 916
+    samseg[radius < 12] = 915
+    samseg[radius < 11] = 24
+    samseg[radius < 9] = 2
+    sinus = np.linalg.norm(world - [0, 0, 12.5], axis=-1) < 1.2
+    samseg[sinus] = 262
+    vein = (radius >= 9.5) & (radius < 10.5) & (np.abs(world[..., 0]) < 1) & (world[..., 2] > 0)
+    samseg[vein] = 914
+    artery = (radius >= 9.5) & (radius < 10.5) & (np.abs(world[..., 0]) < 1) & (world[..., 2] < 0)
+    samseg[artery] = 902
+    brain = np.zeros(shape, np.int32)
+    brain[radius < 9] = 41
+    codes, stats = volumes.tissue_volume(brain, samseg)
+    explicit, _ = volumes.tissue_volume(
+        brain, samseg, samseg_table=volumes.SAMSEG_CHARM_COMBINED_TISSUE
+    )
+    assert np.array_equal(codes, explicit)
+    code = volumes.TISSUE_CODE
+    assert np.all(codes[sinus] == code["air"])
+    assert np.all(codes[vein] == code["csf"])
+    assert np.all(codes[artery] == code["csf"])
+    assert np.all(codes[(radius >= 12) & (radius < 14) & ~sinus] == code["bone"])
+    assert np.all(codes[(radius >= 14) & (radius < 17.5)] == code["skin"])
+    assert np.all(codes[radius < 9] == code["white"])
+    assert stats["head_voxels"] == int(np.sum(samseg != 0))
+    missing = "SAMSEG: labels without a tissue: \\[262, 902, 907, 911, 914, 915, 916\\]"
+    with pytest.raises(ValueError, match=missing):
+        volumes.tissue_volume(brain, samseg, samseg_table=volumes.SAMSEG_TISSUE)
+
+
+def test_atlas_names_of_the_command_line():
+    from mrisegmentation.freesurfer.__main__ import SAMSEG_ATLAS_NAMES
+
+    assert tuple(volumes.SAMSEG_ATLASES) == SAMSEG_ATLAS_NAMES

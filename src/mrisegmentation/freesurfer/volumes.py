@@ -355,6 +355,46 @@ SAMSEG_TISSUE = {
     259: "skin",  # Fluid_Inside_Eyes: the eyes count as soft tissue
 }
 
+# Tissue of every label of SAMSEG's atlas samseg+cc+pons+verm+charm+wmcrowns
+# (FreeSurfer 8.2), which splits the default atlas's skull and soft tissue into the
+# structures of SimNIBS charm's atlas. Same conventions as SAMSEG_TISSUE. Arteries (902)
+# and veins (914) are labels of their own and are mapped to CSF.
+SAMSEG_CHARM_COMBINED_TISSUE = {
+    0: "unknown",
+    **dict.fromkeys(
+        (2, 3, 4, 5, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 26, 28, 30, 31),
+        "brain",
+    ),
+    **dict.fromkeys(
+        (41, 42, 43, 44, 46, 47, 49, 50, 51, 52, 53, 54, 58, 60, 62, 63, 77, 80, 85),
+        "brain",
+    ),
+    **dict.fromkeys((34, 66), "brain"),  # white matter crowns
+    **dict.fromkeys((183, 184), "brain"),  # vermis area
+    192: "brain",  # corpus callosum
+    267: "brain",  # pons belly area
+    **dict.fromkeys((11300, 12300), "brain"),  # high-myelin cortex
+    126: "brain",  # spinal cord: the brainstem's continuation, CSF below the brain mask
+    24: "csf",
+    902: "csf",  # artery
+    914: "csf",  # vein: the dural venous sinuses, inside the CSF space
+    **dict.fromkeys((915, 916), "bone"),  # cortical and cancellous bone
+    262: "air",  # paranasal sinus
+    911: "skin",
+    907: "skin",  # other tissues: fat, muscle, connective tissue
+    908: "skin",  # rectus muscles of the eye
+    909: "skin",  # mucosa lining the sinuses and the nasal cavity
+    930: "skin",  # optic nerve, in the orbit
+    259: "skin",  # fluid inside the eyes: the eyes count as soft tissue
+}
+
+# Label table of each SAMSEG atlas and its folder under $FREESURFER_HOME/average/samseg
+# (None: run_samseg's default).
+SAMSEG_ATLASES = {
+    "charm-combined": (SAMSEG_CHARM_COMBINED_TISSUE, "samseg+cc+pons+verm+charm+wmcrowns"),
+    "default": (SAMSEG_TISSUE, None),
+}
+
 TISSUE_CODE = {name: code for code, name in enumerate(TISSUES, start=1)}
 
 
@@ -430,7 +470,10 @@ def fill_holes(mask: np.ndarray, in_slices: bool) -> np.ndarray:
 
 
 def tissue_volume(
-    brain: np.ndarray, samseg: np.ndarray, fill_slices: bool = True
+    brain: np.ndarray,
+    samseg: np.ndarray,
+    fill_slices: bool = True,
+    samseg_table: Mapping[int, str] = SAMSEG_CHARM_COMBINED_TISSUE,
 ) -> tuple[np.ndarray, dict]:
     """One tissue code per voxel (0 background, 1.. as TISSUES) on the output grid.
 
@@ -443,6 +486,8 @@ def tissue_volume(
         brain: :func:`brain_labels` transferred to the output grid.
         samseg: SAMSEG's ``seg.mgz`` on the output grid.
         fill_slices: Also fill the holes of every slice (see :func:`fill_holes`).
+        samseg_table: Tissue of every label of the SAMSEG atlas that made
+            ``samseg`` (a table of :data:`SAMSEG_ATLASES`).
 
     Returns:
         The tissue code volume (uint8) and counts of the rules.
@@ -452,13 +497,13 @@ def tissue_volume(
     codes[brain_mask] = _codes(brain[brain_mask], ASEG_TISSUE, TISSUE_CODE, "aseg")
 
     samseg_codes = {**TISSUE_CODE, "brain": 254, "unknown": 255}
-    extracerebral = _codes(samseg, SAMSEG_TISSUE, samseg_codes, "SAMSEG")
+    extracerebral = _codes(samseg, samseg_table, samseg_codes, "SAMSEG")
     stats = {
         "brain_mask_voxels": int(brain_mask.sum()),
         "samseg_brain_outside_brain_mask_to_csf": int(np.sum((extracerebral == 254) & ~brain_mask)),
         "samseg_extracerebral_inside_brain_mask": {
             name: int(np.sum((extracerebral == samseg_codes[name]) & brain_mask))
-            for name in ("skin", "bone", "csf", "unknown")
+            for name in ("air", "skin", "bone", "csf", "unknown")
         },
     }
     extracerebral[extracerebral == 254] = TISSUE_CODE["csf"]

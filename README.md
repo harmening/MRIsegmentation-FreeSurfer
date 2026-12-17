@@ -42,6 +42,20 @@ code (`--threads 1`) and for the linear algebra library (the two variables). The
 `samseg` rule of the development workflow sets these and the other OpenMP and BLAS
 thread variables to its thread count (`samseg_threads`, default 1).
 
+SAMSEG runs with FreeSurfer's `samseg+cc+pons+verm+charm+wmcrowns` atlas
+(`samseg_atlas: charm-combined`, the default; `run_samseg --atlas`), which splits
+skull and soft tissue into the structures of SimNIBS charm's atlas and labels the
+paranasal sinuses. `samseg_atlas: default` runs SAMSEG with its own default atlas.
+`masks --samseg-atlas` must name the atlas that made `seg.mgz`; each atlas has its
+own table from SAMSEG label to tissue in `mrisegmentation.freesurfer.volumes`. The
+charm-combined atlas labels arteries (902) and veins (914) separately; both are
+mapped to CSF.
+
+If the field of view of the scan ends above the chin (the lower face cut off),
+SAMSEG labels the lowest slices of the image as background, with either atlas. The
+head then has no lower face: the head mask and the scalp surface end some slices
+above the bottom of the image.
+
 ## Development workflow
 
 `workflow/Snakefile` runs all steps for the samples of a config (see

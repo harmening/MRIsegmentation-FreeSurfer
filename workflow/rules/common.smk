@@ -54,6 +54,15 @@ def folder_of(wildcards, output):
     return os.path.dirname(output[0])
 
 
+# Folders of the SAMSEG atlases under $FREESURFER_HOME/average/samseg
+SAMSEG_ATLAS_DIRS = {"charm-combined": "samseg+cc+pons+verm+charm+wmcrowns", "default": None}
+
+
+def samseg_atlas_argument():
+    folder = SAMSEG_ATLAS_DIRS[config["samseg_atlas"]]
+    return "" if folder is None else f" --atlas $FREESURFER_HOME/average/samseg/{folder}"
+
+
 def erase_arguments(wildcards):
     boxes = SAMPLES[wildcards.sample].get("erase") or []
     return " ".join(
