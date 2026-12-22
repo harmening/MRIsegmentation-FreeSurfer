@@ -85,7 +85,7 @@ def run_surfaces(args: argparse.Namespace) -> None:
     head = np.zeros(reference.shape, dtype=bool)
     for tissue in ("air", "skin", "bone", "csf", "gray", "white"):
         head |= np.asarray(nib.load(mask_path(args.masks_dir, tissue)).dataobj) > 0
-    vertices, faces, spacing = surfaces.scalp_surface(head, args.scalp_vertices)
+    vertices, faces, spacing = surfaces.scalp_surface(head, args.num_scalp_vertices)
     surfaces.write_obj(out / "mask_scalp.obj", vertices + 1.0, faces)
 
     cortex = surfaces.reduced_cortex(args.subject_dir, args.cortex_vertices // 2)
@@ -228,7 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
     surf.add_argument("--out-dir", required=True, help="folder of the OBJ files")
     surf.add_argument("--brain-surface", choices=BRAIN_SURFACES, default="mid")
     surf.add_argument("--cortex-vertices", type=int, default=25000, help="both hemispheres")
-    surf.add_argument("--scalp-vertices", type=int, default=15000, help="approximate")
+    surf.add_argument("--num-scalp-vertices", type=int, default=15000, help="approximate")
     surf.set_defaults(func=run_surfaces)
 
     atlas = steps.add_parser("atlas", help="download an fsaverage atlas, checked by SHA256")

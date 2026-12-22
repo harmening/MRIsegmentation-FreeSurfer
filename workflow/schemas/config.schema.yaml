@@ -26,7 +26,7 @@ properties:
     type: integer
     minimum: 2000
     multipleOf: 2
-  scalp_vertices:
+  num_scalp_vertices:
     type: integer
     minimum: 1000
   threads:
@@ -67,4 +67,4 @@ properties:
       required: [t1]
       additionalProperties: false
 required: [subjects_dir, results_dir, atlas_dir, atlas, brain_surface, cortex_vertices,
-  scalp_vertices, threads, samseg_threads, samseg_atlas, samples]
+  num_scalp_vertices, threads, samseg_threads, samseg_atlas, samples]

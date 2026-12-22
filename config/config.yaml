@@ -18,7 +18,7 @@ atlas: Schaefer17_600
 brain_surface: mid
 # Cortex vertices of both hemispheres; approximate scalp vertices
 cortex_vertices: 25000
-scalp_vertices: 15000
+num_scalp_vertices: 15000
 # Threads of recon-all
 threads: 4
 # Threads of SAMSEG; with one thread its result is repeatable

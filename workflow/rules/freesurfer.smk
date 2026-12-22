@@ -119,14 +119,14 @@ rule surfaces:
         subject=subject_dir,
         brain_surface=config["brain_surface"],
         cortex_vertices=config["cortex_vertices"],
-        scalp_vertices=config["scalp_vertices"],
+        num_scalp_vertices=config["num_scalp_vertices"],
     container:
         PACKAGE_IMAGE
     shell:
         "{params.cli} surfaces --subject-dir {params.subject} --masks-dir {params.masks_dir}"
         " --out-dir {params.out_dir} --brain-surface {params.brain_surface}"
         " --cortex-vertices {params.cortex_vertices}"
-        " --scalp-vertices {params.scalp_vertices} > {log} 2>&1"
+        " --num-scalp-vertices {params.num_scalp_vertices} > {log} 2>&1"
 
 
 rule atlas:
