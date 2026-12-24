@@ -326,3 +326,129 @@ def test_resample_keeps_edge_slices_within_tolerance(edge, distance, edge_kept):
     k = 0 if edge == "first" else 3
     expected = data[0, 0, k] if edge_kept else 0.0
     assert np.allclose(out[..., k], expected, rtol=0, atol=1e-6)
+
+
+def shifted_grid(shape, shift):
+    affine = np.eye(4)
+    affine[:3, 3] = shift
+    return Grid(shape, affine)
+
+
+def test_transfer_within_tissues_equals_transfer_where_all_labels_allowed():
+    """Independent computation: with every label allowed and every voxel given a
+    tissue, the constrained transfer equals transfer_labels."""
+    rng = np.random.default_rng(3)
+    labels = rng.integers(1, 5, size=(12, 11, 10)).astype(np.int32)
+    source = shifted_grid(labels.shape, (0, 0, 0))
+    target = shifted_grid((10, 9, 8), (0.5, 0.25, 0.5))
+    expected, expected_stats = volumes.transfer_labels(labels, source, target)
+    tissue = np.ones(target.shape, np.uint8)
+    out, stats = volumes.transfer_labels_within_tissues(
+        labels, source, target, tissue, dict.fromkeys(range(1, 5), 1)
+    )
+    np.testing.assert_array_equal(out, expected)
+    assert stats["ties"] == expected_stats["ties"]
+    assert stats["unresolved"] == expected_stats["unresolved"]
+    assert stats["other_tissue_largest"] == 0
+    assert stats["without_label"] == 0
+
+
+def test_transfer_within_tissues_takes_the_largest_label_of_the_voxel_tissue():
+    """Analytic oracle: a target voxel a quarter voxel from source voxel 0 along i has
+    weights 3/4 (white label 2) and 1/4 (gray label 7); in the gray mask it takes 7,
+    in the white mask 2, outside both 0. A gray voxel whose neighbours are all white
+    has no label."""
+    labels = np.zeros((4, 2, 2), np.int32)
+    labels[0] = 2
+    labels[1] = 7
+    labels[2:] = 2
+    source = shifted_grid(labels.shape, (0, 0, 0))
+    target = shifted_grid((3, 1, 1), (0.25, 0, 0))
+    gray, white = volumes.TISSUE_CODE["gray"], volumes.TISSUE_CODE["white"]
+    tissue_of = {2: white, 7: gray}
+    for voxel_tissue, expected in ((gray, 7), (white, 2), (0, 0)):
+        tissue = np.zeros(target.shape, np.uint8)
+        tissue[0] = voxel_tissue
+        out, stats = volumes.transfer_labels_within_tissues(
+            labels, source, target, tissue, tissue_of
+        )
+        assert out[0, 0, 0] == expected
+        assert stats["other_tissue_largest"] == (1 if voxel_tissue == gray else 0)
+    tissue = np.zeros(target.shape, np.uint8)
+    tissue[2] = gray
+    out, stats = volumes.transfer_labels_within_tissues(labels, source, target, tissue, tissue_of)
+    assert out[2, 0, 0] == 0
+    assert stats["without_label"] == 1
+
+
+def test_label_tissue_codes():
+    codes = volumes.label_tissue_codes([0, 2, 17, 24, 1005, 2003], cortex=[1005, 2003])
+    gray, white = volumes.TISSUE_CODE["gray"], volumes.TISSUE_CODE["white"]
+    assert codes == {2: white, 17: gray, 1005: gray, 2003: gray}
+    with pytest.raises(ValueError, match="without a tissue"):
+        volumes.label_tissue_codes([2, 99], cortex=[])
+
+
+def brute_force_fill(labels, tissue, spacing):
+    out = labels.copy()
+    ijk = np.indices(labels.shape).reshape(3, -1).T
+    flat_labels, flat_tissue = labels.ravel(), tissue.ravel()
+    for voxel in np.flatnonzero((flat_tissue != 0) & (flat_labels == 0)):
+        same = np.flatnonzero((flat_tissue == flat_tissue[voxel]) & (flat_labels != 0))
+        squared = np.sum(((ijk[same] - ijk[voxel]) * spacing) ** 2, axis=1)
+        out.ravel()[voxel] = flat_labels[same[np.argmin(squared)]]
+    return out
+
+
+@pytest.mark.parametrize("spacing", [(1.0, 1.0, 1.0), (0.7, 1.3, 2.9)])
+def test_fill_from_nearest_of_tissue_equals_brute_force(spacing):
+    """Independent computation: a brute-force nearest search over every labelled voxel
+    of the same tissue (np.argmin takes the first in C order on ties)."""
+    rng = np.random.default_rng(11)
+    shape = (9, 8, 7)
+    tissue = rng.integers(0, 3, size=shape).astype(np.uint8)
+    labels = np.where(tissue == 1, rng.integers(10, 15, size=shape), 0)
+    labels = np.where(tissue == 2, rng.integers(20, 25, size=shape), labels).astype(np.int32)
+    labels[rng.random(shape) < 0.6] = 0
+    expected = brute_force_fill(labels, tissue, np.asarray(spacing))
+    out, filled = volumes.fill_from_nearest_of_tissue(labels, tissue, spacing)
+    np.testing.assert_array_equal(out, expected)
+    assert filled == int(np.sum((tissue != 0) & (labels == 0)))
+    assert not np.any((tissue != 0) & (out == 0))
+    assert np.all(out[tissue == 0] == 0)
+    assert set(np.unique(out[tissue == 1])) <= set(range(10, 15))
+
+
+def test_fill_from_nearest_of_tissue_tie_goes_to_first_in_c_order():
+    """Analytic oracle: the empty voxel (1, 1, 1) is 1 mm from (0, 1, 1) and (1, 1, 2)
+    and from (2, 1, 1); the first of them in C order, (0, 1, 1), gives its label.
+    A labelled voxel of another tissue nearer by is never used."""
+    labels = np.zeros((3, 3, 3), np.int32)
+    tissue = np.zeros((3, 3, 3), np.uint8)
+    for ijk, label in (((2, 1, 1), 5), ((1, 1, 2), 6), ((0, 1, 1), 7)):
+        labels[ijk], tissue[ijk] = label, 1
+    tissue[1, 1, 1] = 1
+    labels[1, 2, 1], tissue[1, 2, 1] = 9, 2
+    out, filled = volumes.fill_from_nearest_of_tissue(labels, tissue, (1.0, 1.0, 1.0))
+    assert filled == 1
+    assert out[1, 1, 1] == 7
+    out, _ = volumes.fill_from_nearest_of_tissue(labels, tissue, (1.0, 1.0, 0.5))
+    assert out[1, 1, 1] == 6
+
+
+def test_fill_from_nearest_of_tissue_without_a_labelled_voxel():
+    labels = np.zeros((2, 2, 2), np.int32)
+    tissue = np.ones((2, 2, 2), np.uint8)
+    with pytest.raises(ValueError, match="no labelled voxel"):
+        volumes.fill_from_nearest_of_tissue(labels, tissue, (1.0, 1.0, 1.0))
+
+
+def test_grid_spacing_of_oblique_affine():
+    """Analytic oracle: a rotation keeps the column norms 0.5, 1 and 2."""
+    angle = np.deg2rad(30)
+    rotation = np.array(
+        [[np.cos(angle), -np.sin(angle), 0], [np.sin(angle), np.cos(angle), 0], [0, 0, 1]]
+    )
+    affine = np.eye(4)
+    affine[:3, :3] = rotation @ np.diag([0.5, 1.0, 2.0])
+    assert np.allclose(Grid((2, 2, 2), affine).spacing, (0.5, 1.0, 2.0))

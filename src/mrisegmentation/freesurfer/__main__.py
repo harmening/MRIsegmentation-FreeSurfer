@@ -1,7 +1,8 @@
 """Command-line interface of the FreeSurfer path: one subcommand per step.
 
 Every step reads files and writes files. None calls a FreeSurfer program: the
-steps read the outputs of ``recon-all`` and SAMSEG with nibabel.
+steps read the outputs of ``recon-all``, SAMSEG, ``mri_surf2surf`` and
+``mri_aparc2aseg`` with nibabel.
 """
 
 import argparse
@@ -132,24 +133,65 @@ def run_atlas(args: argparse.Namespace) -> None:
         print(path)
 
 
+def checked_atlas(annot_dir: str | Path, atlas: str, hemisphere: str):
+    from mrisegmentation import parcellation
+
+    annot = annot_path(annot_dir, atlas, hemisphere)
+    expected = parcellation.ATLASES[atlas][hemisphere][1]
+    if parcellation.sha256(annot) != expected:
+        raise ValueError(f"{annot}: SHA256 differs from {expected}.")
+    return parcellation.read_atlas(annot, hemisphere)
+
+
+def subject_annot_path(directory: str | Path, atlas: str, hemisphere: str) -> Path:
+    return Path(directory) / f"{hemisphere}.{atlas}.annot"
+
+
+# Files of a subject directory and of fsaverage that mri_surf2surf and mri_aparc2aseg read
+SUBJECT_FILES = (
+    "mri/aseg.mgz",
+    "mri/ribbon.mgz",
+    *(f"surf/{h}.{name}" for h in ("lh", "rh") for name in ("white", "pial", "sphere.reg")),
+)
+FSAVERAGE_FILES = tuple(f"surf/{h}.{name}" for h in ("lh", "rh") for name in ("sphere.reg", "orig"))
+
+
+def link_files(source: Path, names: tuple[str, ...], destination: Path) -> None:
+    """Symbolic links ``destination/<name>`` to ``source/<name>``, replacing old links."""
+    for name in names:
+        target = source.absolute() / name
+        if not target.is_file():
+            raise FileNotFoundError(target)
+        link = destination / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        partial = link.with_name(link.name + ".partial")
+        partial.unlink(missing_ok=True)
+        partial.symlink_to(target)
+        partial.replace(link)
+
+
+def run_subject_links(args: argparse.Namespace) -> None:
+    subjects = Path(args.out_dir)
+    link_files(Path(args.subject_dir), SUBJECT_FILES, subjects / args.name)
+    (subjects / args.name / "label").mkdir(exist_ok=True)
+    link_files(Path(args.fsaverage_dir), FSAVERAGE_FILES, subjects / "fsaverage")
+    print(
+        json.dumps({"subjects_dir": str(subjects), "links": len(SUBJECT_FILES + FSAVERAGE_FILES)})
+    )
+
+
 def run_parcels(args: argparse.Namespace) -> None:
     from mrisegmentation import parcellation
 
     subset = json.loads(Path(args.subset).read_text())
     labels, atlases = {}, {}
     for hemisphere in ("lh", "rh"):
-        annot = annot_path(args.annot_dir, args.atlas, hemisphere)
-        expected = parcellation.ATLASES[args.atlas][hemisphere][1]
-        if parcellation.sha256(annot) != expected:
-            raise ValueError(f"{annot}: SHA256 differs from {expected}.")
-        atlases[hemisphere] = parcellation.read_atlas(annot, hemisphere)
-        subject_sphere, _ = nib.freesurfer.read_geometry(
-            Path(args.subject_dir) / "surf" / f"{hemisphere}.sphere.reg"
+        atlases[hemisphere] = checked_atlas(args.annot_dir, args.atlas, hemisphere)
+        full = parcellation.subject_labels(
+            subject_annot_path(args.subject_annot_dir, args.atlas, hemisphere),
+            atlases[hemisphere],
+            hemisphere,
         )
-        atlas_sphere, _ = nib.freesurfer.read_geometry(
-            Path(args.fsaverage_dir) / "surf" / f"{hemisphere}.sphere.reg"
-        )
-        full = parcellation.vertex_labels(subject_sphere, atlas_sphere, atlases[hemisphere])
         labels[hemisphere] = full[np.asarray(subset[hemisphere], dtype=np.int64)]
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -162,6 +204,35 @@ def run_parcels(args: argparse.Namespace) -> None:
             parcellation.labelmap_entries(atlas),
         )
     print(json.dumps({"parcels": len(entries)}))
+
+
+def run_parcellation(args: argparse.Namespace) -> None:
+    from mrisegmentation import parcellation
+    from mrisegmentation.freesurfer import volumes
+
+    atlases = {h: checked_atlas(args.annot_dir, args.atlas, h) for h in ("lh", "rh")}
+    source_image = nib.load(args.volume)
+    source = np.asarray(source_image.dataobj).astype(np.int32)
+    gray = nib.load(mask_path(args.masks_dir, "gray"))
+    grid = volumes.Grid.of(gray)
+    tissue = np.zeros(grid.shape, dtype=np.uint8)
+    for name in ("gray", "white"):
+        mask = np.asarray(nib.load(mask_path(args.masks_dir, name)).dataobj) > 0
+        tissue[mask] = volumes.TISSUE_CODE[name]
+    present = np.unique(source).tolist()
+    label_tissue = volumes.label_tissue_codes(present, parcellation.cortex_codes(atlases))
+    labels, stats = volumes.transfer_labels_within_tissues(
+        source, volumes.Grid.of(source_image), grid, tissue, label_tissue
+    )
+    labels, stats["filled"] = volumes.fill_from_nearest_of_tissue(labels, tissue, grid.spacing)
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    nib.save(volumes.nifti(labels.astype(np.int16), grid), out / f"parcellation_{args.atlas}.nii")
+    table = parcellation.volume_color_table(
+        labels, atlases, parcellation.read_color_table(args.color_table)
+    )
+    parcellation.write_color_table(out / f"parcellation_{args.atlas}_lut.txt", table)
+    print(json.dumps({"source_labels": len(present), "codes": len(table), **stats}))
 
 
 def run_deformations(args: argparse.Namespace) -> None:
@@ -236,14 +307,40 @@ def build_parser() -> argparse.ArgumentParser:
     atlas.add_argument("--out-dir", required=True, help="folder of the atlas files")
     atlas.set_defaults(func=run_atlas)
 
+    links = steps.add_parser(
+        "subject-links",
+        help="subjects directory of links to a subject's files and to fsaverage, own label/",
+    )
+    links.add_argument("--subject-dir", required=True, help="FreeSurfer subject directory")
+    links.add_argument("--name", required=True, help="subject name in the new directory")
+    links.add_argument(
+        "--fsaverage-dir", required=True, help="fsaverage (surf/?h.sphere.reg, ?h.orig)"
+    )
+    links.add_argument("--out-dir", required=True, help="the new subjects directory")
+    links.set_defaults(func=run_subject_links)
+
     parcels = steps.add_parser("parcels", help="parcels.json and labelmaps of an fsaverage atlas")
-    parcels.add_argument("--subject-dir", required=True, help="FreeSurfer subject directory")
-    parcels.add_argument("--fsaverage-dir", required=True, help="fsaverage (surf/?h.sphere.reg)")
+    parcels.add_argument(
+        "--subject-annot-dir",
+        required=True,
+        help="?h.<atlas>.annot of the subject, mapped from fsaverage (mri_surf2surf)",
+    )
     parcels.add_argument("--subset", required=True, help="cortex_subset.json (surfaces step)")
     parcels.add_argument("--annot-dir", required=True, help="atlas files (atlas step)")
     parcels.add_argument("--atlas", default="Schaefer17_600", help="atlas name")
     parcels.add_argument("--out-dir", required=True, help="folder of parcels.json")
     parcels.set_defaults(func=run_parcels)
+
+    volume = steps.add_parser(
+        "parcellation", help="labelled volume of an atlas on the output grid, with its colour table"
+    )
+    volume.add_argument("--volume", required=True, help="labelled volume of mri_aparc2aseg")
+    volume.add_argument("--masks-dir", required=True, help="folder of mask_<tissue>.nii")
+    volume.add_argument("--annot-dir", required=True, help="atlas files (atlas step)")
+    volume.add_argument("--color-table", required=True, help="FreeSurferColorLUT.txt")
+    volume.add_argument("--atlas", default="Schaefer17_600", help="atlas name")
+    volume.add_argument("--out-dir", required=True, help="folder of parcellation_<atlas>.nii")
+    volume.set_defaults(func=run_parcellation)
 
     deform = steps.add_parser(
         "deformations", help="y_ and iy_ (SPM format) from talairach.xfm and MNI305-to-MNI152"

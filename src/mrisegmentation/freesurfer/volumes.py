@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 import nibabel as nib
 import numpy as np
-from scipy import ndimage
+from scipy import ndimage, spatial
 
 TISSUES = ("air", "skin", "bone", "csf", "gray", "white")
 
@@ -37,6 +37,10 @@ class Grid:
     @property
     def size(self) -> int:
         return int(np.prod(self.shape))
+
+    @property
+    def spacing(self) -> tuple[float, float, float]:
+        return tuple(float(n) for n in np.linalg.norm(self.affine[:3, :3], axis=0))
 
     @property
     def voxel_volume(self) -> float:
@@ -300,6 +304,132 @@ def transfer_labels(
     return out.reshape(target.shape), stats
 
 
+def transfer_labels_within_tissues(
+    labels: np.ndarray,
+    source: Grid,
+    target: Grid,
+    target_tissue: np.ndarray,
+    label_tissue: Mapping[int, int],
+    background: int = 0,
+) -> tuple[np.ndarray, dict[str, int]]:
+    """A label volume moved onto another grid, each target voxel choosing among the
+    labels of its own tissue.
+
+    ``target_tissue`` gives the tissue code of every target voxel (0 for none).
+    A voxel with a tissue takes, among the labels of that tissue
+    (``label_tissue``), the one with the largest trilinear indicator, with the tie
+    rule of :func:`transfer_labels`. Voxels without a tissue, and voxels none of
+    whose eight surrounding source voxels carries a label of their tissue, get
+    ``background``. Only the voxels with a tissue are computed.
+
+    Args:
+        labels: Integer label volume on ``source``.
+        source: Grid of ``labels``.
+        target: Grid to transfer to.
+        target_tissue: Tissue code per voxel of ``target`` (0: none).
+        label_tissue: Tissue code of every label that can be chosen; labels not
+            listed are never chosen.
+        background: Label of the space outside ``source`` and of voxels left
+            without a label.
+
+    Returns:
+        The label volume on ``target`` (dtype of ``labels``) and counts:
+        ``voxels`` (with a tissue), ``other_tissue_largest`` (a label of another
+        tissue had the largest indicator), ``without_label`` (no label of their
+        tissue among the eight), ``ties`` and ``unresolved`` as in
+        :func:`transfer_labels`.
+    """
+    labels = np.asarray(labels)
+    target_tissue = np.asarray(target_tissue).ravel()
+    lookup = np.zeros(
+        max(int(labels.max()), max(label_tissue, default=0), background) + 1, np.int64
+    )
+    for label, tissue in label_tissue.items():
+        lookup[label] = tissue
+    out = np.full(target.size, background, dtype=labels.dtype)
+    voxels = np.flatnonzero(target_tissue)
+    stats = {"voxels": len(voxels), "other_tissue_largest": 0, "without_label": 0}
+    stats |= {"ties": 0, "unresolved": 0}
+    for start in range(0, len(voxels), TRANSFER_BLOCK):
+        chunk = voxels[start : start + TRANSFER_BLOCK]
+        tissue = target_tissue[chunk][:, None]
+        ijk = np.column_stack(np.unravel_index(chunk, target.shape)).astype(np.float64)
+        coords = source_coordinates(target, source, ijk)
+        base = np.floor(coords).astype(np.int64)
+        fraction = coords - base
+        values = _neighbour_labels(labels, base, LINEAR_OFFSETS, background)
+        weights = _neighbour_weights(_linear_weights(fraction), LINEAR_OFFSETS, 0)
+        scores = _label_scores(values, weights)
+        rows = np.arange(len(values))
+        largest = values[rows, _first_true(_on_top(scores))]
+        stats["other_tissue_largest"] += int(np.sum(lookup[largest] != tissue[:, 0]))
+        own = lookup[values] == tissue
+        has_own = own.any(axis=1)
+        stats["without_label"] += int(np.sum(~has_own))
+        is_top = own & _on_top(np.where(own, scores, -np.inf))
+        winner = np.where(has_own, values[rows, _first_true(is_top)], background)
+        tied = has_own & np.any(is_top & (values != winner[:, None]), axis=1)
+        for part in np.array_split(np.flatnonzero(tied), max(1, tied.sum() // 16384)):
+            if len(part) == 0:
+                continue
+            picked, unresolved = _cubic_winner(
+                labels, base[part], fraction[part], values[part], is_top[part], background
+            )
+            winner[part] = picked
+            stats["ties"] += len(part)
+            stats["unresolved"] += int(unresolved.sum())
+        out[chunk] = winner
+    return out.reshape(target.shape), stats
+
+
+def fill_from_nearest_of_tissue(
+    labels: np.ndarray, tissue: np.ndarray, spacing: Iterable[float], background: int = 0
+) -> tuple[np.ndarray, int]:
+    """Voxels of a tissue left at ``background`` take the label of the nearest
+    labelled voxel of the same tissue.
+
+    Distances are Euclidean in mm through ``spacing``. Among equally near voxels
+    the first in C order of the grid wins. Only labels present before the fill are
+    copied, so the result does not depend on the order of the filled voxels.
+
+    Args:
+        labels: Label volume.
+        tissue: Tissue code per voxel of ``labels`` (0: none).
+        spacing: Voxel size along each axis in mm.
+        background: Label of unlabelled voxels.
+
+    Returns:
+        The filled label volume and the number of voxels filled.
+
+    Raises:
+        ValueError: If a tissue has unlabelled voxels but no labelled one.
+    """
+    spacing = np.asarray(tuple(spacing), np.float64)
+    out = np.array(labels, copy=True)
+    flat_labels, flat_tissue = out.ravel(), np.asarray(tissue).ravel()
+    unlabelled = (flat_tissue != 0) & (flat_labels == background)
+    filled = 0
+    for code in np.unique(flat_tissue[unlabelled]):
+        empty = np.flatnonzero(unlabelled & (flat_tissue == code))
+        known = np.flatnonzero((flat_tissue == code) & (flat_labels != background))
+        if len(known) == 0:
+            raise ValueError(f"tissue {code} has no labelled voxel to fill from")
+        known_ijk = np.column_stack(np.unravel_index(known, labels.shape))
+        empty_ijk = np.column_stack(np.unravel_index(empty, labels.shape))
+        tree = spatial.cKDTree(known_ijk * spacing)
+        nearest, _ = tree.query(empty_ijk * spacing)
+        candidates = tree.query_ball_point(
+            empty_ijk * spacing, nearest * (1 + 1e-9) + 1e-9, return_sorted=True
+        )
+        for voxel, ijk, rows in zip(empty, empty_ijk, candidates, strict=True):
+            rows = np.asarray(rows)
+            squared = np.sum(((known_ijk[rows] - ijk) * spacing) ** 2, axis=1)
+            closest = rows[squared == squared.min()]
+            flat_labels[voxel] = flat_labels[known[closest.min()]]
+        filled += len(empty)
+    return out, filled
+
+
 def _cubic_winner(labels, base, fraction, linear_values, linear_top, background):
     """Label with the largest cubic B-spline indicator among those on top of the
     trilinear vote (``linear_top``); a tie goes to the first of the eight trilinear
@@ -419,6 +549,29 @@ def _codes(labels: np.ndarray, table: Mapping[int, str], tissue_code: Mapping[st
     for label in present:
         lookup[label] = tissue_code[table[int(label)]]
     return lookup[labels]
+
+
+def label_tissue_codes(labels: Iterable[int], cortex: Iterable[int]) -> dict[int, int]:
+    """Tissue code of every brain label among ``labels``: ``aseg`` labels by
+    :data:`ASEG_TISSUE`, the ``cortex`` codes (parcels) as gray matter.
+
+    Unlabelled voxels (0) and the CSF outside the brain (24) have no tissue.
+
+    Raises:
+        ValueError: If a label is none of these.
+    """
+    cortex = set(cortex)
+    codes, unknown = {}, []
+    for label in labels:
+        if label in cortex:
+            codes[label] = TISSUE_CODE["gray"]
+        elif label in ASEG_TISSUE:
+            codes[label] = TISSUE_CODE[ASEG_TISSUE[label]]
+        elif label not in (0, EXTRACEREBRAL_CSF):
+            unknown.append(label)
+    if unknown:
+        raise ValueError(f"labels without a tissue: {sorted(unknown)}")
+    return codes
 
 
 def brain_labels(aseg: np.ndarray, ribbon: np.ndarray) -> tuple[np.ndarray, dict[str, int]]:

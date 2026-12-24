@@ -37,6 +37,10 @@ properties:
     description: threads of SAMSEG; one gives a repeatable result
     type: integer
     minimum: 1
+  aparc2aseg_threads:
+    description: threads of mri_aparc2aseg; one gives a repeatable result
+    type: integer
+    minimum: 1
   samseg_atlas:
     description: SAMSEG atlas; charm-combined is samseg+cc+pons+verm+charm+wmcrowns, default is SAMSEG's own
     enum: [charm-combined, default]
@@ -67,4 +71,5 @@ properties:
       required: [t1]
       additionalProperties: false
 required: [subjects_dir, results_dir, atlas_dir, atlas, brain_surface, cortex_vertices,
-  num_scalp_vertices, threads, samseg_threads, samseg_atlas, samples]
+  num_scalp_vertices, threads, samseg_threads, aparc2aseg_threads, samseg_atlas,
+  samples]

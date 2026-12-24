@@ -30,11 +30,26 @@ wildcard_constraints:
 
 localrules:
     all,
+    head_model_files,
+    parcellations,
 
 
 rule all:
+    """Head model files and labelled volumes of every sample."""
+    input:
+        [path for sample in SAMPLES for path in contract(sample) + parcellation_files(sample)],
+
+
+rule head_model_files:
+    """The files that cedalion's head model workflow reads."""
     input:
         [path for sample in SAMPLES for path in contract(sample)],
+
+
+rule parcellations:
+    """The labelled volume of the atlas and its colour table."""
+    input:
+        [path for sample in SAMPLES for path in parcellation_files(sample)],
 
 
 include: "rules/freesurfer.smk"

@@ -1,16 +1,23 @@
 """Cortical parcels of a subject from an atlas on fsaverage.
 
 Each subject vertex takes the label of the nearest fsaverage vertex on the
-registered spheres (``?h.sphere.reg`` of the subject and of fsaverage). The
+registered spheres (``?h.sphere.reg`` of the subject and of fsaverage), either
+computed here (:func:`vertex_labels`) or read from the subject annotation that
+FreeSurfer's ``mri_surf2surf`` maps from the atlas (:func:`subject_labels`). The
 results are written as ``parcels.json`` (one entry per hemisphere and parcel
 with 0-based vertex indices, colour in 0..1, name and hemisphere) and as one
 labelmap per hemisphere (``key``, ``name``, ``color`` per atlas label).
+
+The labelled volume of an atlas (cortex parcels and ``aseg`` structures) has one
+lookup table in FreeSurfer's colour table format: left parcel k has the code
+1000 + k, right parcel k 2000 + k, with k the annotation index.
 """
 
 import hashlib
 import json
 import re
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +26,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 HEMISPHERES = {"lh": "LH", "rh": "RH"}
+CORTEX_CODE_OFFSET = {"lh": 1000, "rh": 2000}
 LABELMAP_HEMISPHERE = {"lh": "L", "rh": "R"}
 
 _CBIG = (
@@ -49,6 +57,7 @@ class Atlas:
     names: list[str]
     colors: np.ndarray  # RGB 0..255 per label index
     keys: np.ndarray  # FreeSurfer annotation value r + 256 g + 65536 b
+    transparency: np.ndarray  # 0..255 per label index, the colour table's fourth column
 
 
 def sha256(path: str | Path) -> str:
@@ -99,6 +108,7 @@ def read_atlas(annot: str | Path, hemisphere: str) -> Atlas:
         names=[output_name(n.decode(), hemisphere) for n in names],
         colors=ctab[:, :3],
         keys=ctab[:, 4],
+        transparency=ctab[:, 3],
     )
 
 
@@ -108,6 +118,19 @@ def vertex_labels(
     """Atlas label index of every subject vertex: nearest atlas vertex on the registered spheres."""
     _, nearest = cKDTree(atlas_sphere_reg).query(subject_sphere_reg, workers=-1)
     return atlas.labels[nearest]
+
+
+def subject_labels(annot: str | Path, atlas: Atlas, hemisphere: str) -> np.ndarray:
+    """Atlas label index of every subject vertex, from an annotation mapped from ``atlas``.
+
+    Raises:
+        ValueError: If a vertex has no label, or the annotation's labels are not
+            those of ``atlas`` in the same order.
+    """
+    subject = read_atlas(annot, hemisphere)
+    if subject.names != atlas.names or not np.array_equal(subject.keys, atlas.keys):
+        raise ValueError(f"{annot}: its labels are not those of the atlas.")
+    return subject.labels
 
 
 def parcels_entries(labels: dict[str, np.ndarray], atlases: dict[str, Atlas]) -> list[dict]:
@@ -152,3 +175,61 @@ def labelmap_entries(atlas: Atlas) -> list[dict]:
 
 def write_json(path: str | Path, content) -> None:
     Path(path).write_text(json.dumps(content, indent=1))
+
+
+def cortex_codes(atlases: Mapping[str, Atlas]) -> dict[int, tuple[str, tuple[int, ...]]]:
+    """Code, name and RGBA colour of every parcel in the labelled volume."""
+    return {
+        CORTEX_CODE_OFFSET[hemisphere] + index: (
+            name,
+            (*(int(c) for c in atlas.colors[index]), int(atlas.transparency[index])),
+        )
+        for hemisphere, atlas in atlases.items()
+        for index, name in enumerate(atlas.names)
+    }
+
+
+def read_color_table(path: str | Path) -> dict[int, tuple[str, tuple[int, ...]]]:
+    """A colour table in FreeSurfer's text format (``index name R G B A`` per line)."""
+    table = {}
+    for line in Path(path).read_text().splitlines():
+        fields = line.split()
+        if len(fields) < 6 or fields[0].startswith("#"):
+            continue
+        table[int(fields[0])] = (fields[1], tuple(int(v) for v in fields[2:6]))
+    return table
+
+
+def write_color_table(path: str | Path, table: Mapping[int, tuple[str, tuple[int, ...]]]) -> None:
+    """Write a colour table in FreeSurfer's text format, in code order."""
+    width = max(len(name) for name, _ in table.values()) + 2
+    lines = [
+        f"{code:<6d}{name:<{width}s}" + "".join(f"{value:<4d}" for value in rgba).rstrip()
+        for code, (name, rgba) in sorted(table.items())
+    ]
+    Path(path).write_text("\n".join(lines) + "\n")
+
+
+def volume_color_table(
+    codes: np.ndarray,
+    atlases: Mapping[str, Atlas],
+    freesurfer_table: Mapping[int, tuple[str, tuple[int, ...]]],
+) -> dict[int, tuple[str, tuple[int, ...]]]:
+    """Colour table of the codes of a labelled volume, with 0 as ``Unknown``.
+
+    Parcels take their names and colours from the atlas, every other code from
+    ``freesurfer_table`` (FreeSurfer's ``FreeSurferColorLUT.txt``).
+
+    Raises:
+        ValueError: If a code is in neither.
+    """
+    parcels = cortex_codes(atlases)
+    table = {0: ("Unknown", (0, 0, 0, 0))}
+    for code in np.unique(codes).tolist():
+        if code == 0:
+            continue
+        entry = parcels.get(code) or freesurfer_table.get(code)
+        if entry is None:
+            raise ValueError(f"code {code} is neither a parcel nor in FreeSurfer's colour table.")
+        table[code] = entry
+    return table
