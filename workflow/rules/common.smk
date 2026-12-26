@@ -168,10 +168,9 @@ def package_source():
 
 def image_mounts_and_env(image):
     """Folders mounted at the same path and environment variables of an image."""
-    mounts = [RESULTS_DIR]
+    mounts = [RESULTS_DIR, SUBJECTS_DIR]
     env = []
     if image == "freesurfer":
-        mounts.append(SUBJECTS_DIR)
         env.append(("SUBJECTS_DIR", shlex.quote(SUBJECTS_DIR)))
         if LICENSE:
             mounts.append(LICENSE)

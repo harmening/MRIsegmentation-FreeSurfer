@@ -22,10 +22,10 @@ container:
   engine: docker
   images:
     freesurfer: freesurfer/freesurfer:8.2.0
-    package: ghcr.io/harmening/mrisegmentation-freesurfer:0.2.0
+    package: ghcr.io/harmening/mrisegmentation-freesurfer:v0.2.0
   apptainer_images:
     freesurfer: docker://freesurfer/freesurfer:8.2.0
-    package: docker://ghcr.io/harmening/mrisegmentation-freesurfer:0.2.0
+    package: docker://ghcr.io/harmening/mrisegmentation-freesurfer:v0.2.0
   # docker only: host (run as the calling user; with rootless Podman or Docker that
   # is root in the container), root, or "uid:gid"
   user: host

@@ -170,7 +170,7 @@ Each image rule builds its own `docker run` or `apptainer exec` line, mounts
 `results_dir` and `subjects_dir` at the same path and runs as the calling user
 (`user: host`). FreeSurfer programs run in the official image
 `freesurfer/freesurfer:8.2.0`, the Python steps in the package image
-`ghcr.io/harmening/mrisegmentation-freesurfer:0.2.0`. With `engine: none` both run
+`ghcr.io/harmening/mrisegmentation-freesurfer:v0.2.0`. With `engine: none` both run
 in the local environment (FreeSurfer on the `PATH`, `FS_LICENSE` set).
 
 `.test/config/config.yaml` is for dry runs only:
@@ -199,7 +199,7 @@ reads files and writes files. No step calls a FreeSurfer program.
 ## Docker
 
 ```bash
-docker build -t ghcr.io/harmening/mrisegmentation-freesurfer:0.2.0 .
+docker build -t ghcr.io/harmening/mrisegmentation-freesurfer:v0.2.0 .
 ```
 
 The image holds the Python package and the Schaefer annotations (fetched at build
