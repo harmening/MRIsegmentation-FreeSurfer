@@ -1,30 +1,52 @@
-# Settings of the development workflow (workflow/Snakefile). Runs on real data pass
-# their own file with --configfile.
+# Settings of the FreeSurfer segmentation pipeline (workflow/Snakefile), and the
+# defaults of every key that --configfile or --config leaves out.
 #
 # samples:
-#   sub01:
-#     t1: /data/sub01/T1.nii      # native T1, the input of recon-all
-#     erase:                      # optional boxes in world mm, zeroed before SAMSEG
-#       - {x: [-90, -60], y: [-10, 12], z: [103, 108]}
+#   sub01:               # input: <results_dir>/sub01/sub01.nii
+#     t2: false          # true: also <results_dir>/sub01/T2_sub01.nii (recon-all -T2pial)
+#     options: {}
 
-# FreeSurfer subject directories: <subjects_dir>/<sample>
-subjects_dir: subjects
-# Per sample: <results_dir>/<sample>/ holds the files of the head model
+samples: {}
+# Per sample: <results_dir>/<sample>/ holds the input <sample>.nii, the output
+# folder segmentation/ and the intermediate files in freesurfer/
 results_dir: results
-# Downloaded atlas files
-atlas_dir: atlas
-atlas: Schaefer17_600
+# Approximate scalp vertices; cortex vertices of both hemispheres
+num_scalp_vertices: 15000
+cortex_vertices: 25000
 # Surface written as mask_brain.obj: pial | mid | white
 brain_surface: mid
-# Cortex vertices of both hemispheres; approximate scalp vertices
-cortex_vertices: 25000
-num_scalp_vertices: 15000
-# Threads of recon-all
-threads: 4
-# Threads of SAMSEG; with one thread its result is repeatable
-samseg_threads: 1
-# Threads of mri_aparc2aseg; with one thread its result is repeatable
-aparc2aseg_threads: 1
+atlas: Schaefer17_600
+
+container:
+  # docker | apptainer | none (FreeSurfer and the package in the local environment)
+  engine: docker
+  images:
+    freesurfer: freesurfer/freesurfer:8.2.0
+    package: ghcr.io/harmening/mrisegmentation-freesurfer:0.2.0
+  apptainer_images:
+    freesurfer: docker://freesurfer/freesurfer:8.2.0
+    package: docker://ghcr.io/harmening/mrisegmentation-freesurfer:0.2.0
+  # docker only: host (run as the calling user; with rootless Podman or Docker that
+  # is root in the container), root, or "uid:gid"
+  user: host
+  # appended to docker run / apptainer exec
+  extra_args: ""
+
+# Threads and memory of each job; recon-all asks for 24000 MB
+resources:
+  threads: 4
+  mem_mb: 8000
+
+# FreeSurfer subject directories: <subjects_dir>/<sample>. A finished one is used
+# as it is, an unfinished one is resumed.
+subjects_dir: subjects
 # SAMSEG atlas: charm-combined (samseg+cc+pons+verm+charm+wmcrowns) | default (SAMSEG's own)
 samseg_atlas: charm-combined
-samples: {}
+# Threads of SAMSEG; with one thread its result is repeatable
+samseg_threads: 1
+# y_ and iy_: talairach (talairach.xfm, affine) | synthmorph (recon-all's SynthMorph
+# warp to MNI152 2009c, see README)
+mni_registration: talairach
+# FreeSurfer licence file, mounted into the FreeSurfer image; null: FS_LICENSE of the
+# environment (engine none)
+freesurfer_license: null

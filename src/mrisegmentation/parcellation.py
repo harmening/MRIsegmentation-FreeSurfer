@@ -4,9 +4,8 @@ Each subject vertex takes the label of the nearest fsaverage vertex on the
 registered spheres (``?h.sphere.reg`` of the subject and of fsaverage), either
 computed here (:func:`vertex_labels`) or read from the subject annotation that
 FreeSurfer's ``mri_surf2surf`` maps from the atlas (:func:`subject_labels`). The
-results are written as ``parcels.json`` (one entry per hemisphere and parcel
-with 0-based vertex indices, colour in 0..1, name and hemisphere) and as one
-labelmap per hemisphere (``key``, ``name``, ``color`` per atlas label).
+results are written as ``parcels.json``: one entry per hemisphere and parcel with
+0-based vertex indices, colour in 0..1, name and hemisphere.
 
 The labelled volume of an atlas (cortex parcels and ``aseg`` structures) has one
 lookup table in FreeSurfer's colour table format: left parcel k has the code
@@ -16,6 +15,7 @@ lookup table in FreeSurfer's colour table format: left parcel k has the code
 import hashlib
 import json
 import re
+import shutil
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,7 +27,6 @@ from scipy.spatial import cKDTree
 
 HEMISPHERES = {"lh": "LH", "rh": "RH"}
 CORTEX_CODE_OFFSET = {"lh": 1000, "rh": 2000}
-LABELMAP_HEMISPHERE = {"lh": "L", "rh": "R"}
 
 _CBIG = (
     "https://raw.githubusercontent.com/ThomasYeoLab/CBIG/"
@@ -68,21 +67,30 @@ def sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def fetch_atlas(name: str, hemisphere: str, destination: str | Path) -> Path:
-    """Download one hemisphere of an atlas annotation and check its SHA256.
+def fetch_atlas(
+    name: str, hemisphere: str, destination: str | Path, source_dir: str | Path | None = None
+) -> Path:
+    """One hemisphere of an atlas annotation, checked by SHA256.
+
+    The file is copied from ``source_dir`` when that holds it, else downloaded
+    from the pinned commit.
 
     Raises:
-        ValueError: If the downloaded file has another SHA256.
+        ValueError: If the file has another SHA256.
     """
     url, expected = ATLASES[name][hemisphere]
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_suffix(destination.suffix + ".part")
-    urllib.request.urlretrieve(url, partial)
+    local = Path(source_dir) / Path(url).name if source_dir else None
+    if local is not None and local.is_file():
+        shutil.copyfile(local, partial)
+    else:
+        urllib.request.urlretrieve(url, partial)
     digest = sha256(partial)
     if digest != expected:
         partial.unlink()
-        raise ValueError(f"{url}: SHA256 {digest}, expected {expected}")
+        raise ValueError(f"{local or url}: SHA256 {digest}, expected {expected}")
     partial.replace(destination)
     return destination
 
@@ -163,14 +171,6 @@ def parcels_entries(labels: dict[str, np.ndarray], atlases: dict[str, Atlas]) ->
             )
         offset += len(hemisphere_labels)
     return entries
-
-
-def labelmap_entries(atlas: Atlas) -> list[dict]:
-    """Entries ``key``, ``name``, ``color`` (0..1) of every atlas label, in index order."""
-    return [
-        {"key": int(key), "name": name, "color": (color / 255).tolist()}
-        for key, name, color in zip(atlas.keys, atlas.names, atlas.colors, strict=True)
-    ]
 
 
 def write_json(path: str | Path, content) -> None:

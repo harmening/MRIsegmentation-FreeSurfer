@@ -1,75 +1,95 @@
 $schema: "https://json-schema.org/draft/2020-12/schema"
-description: Settings of the development workflow (config/config.yaml).
+description: Settings of the FreeSurfer segmentation pipeline (defaults in config/config.yaml).
 $defs:
-  interval:
-    type: array
-    items:
-      type: number
-    minItems: 2
-    maxItems: 2
+  images:
+    type: object
+    properties:
+      freesurfer:
+        description: official FreeSurfer image, 8.2.0 or later
+        type: string
+      package:
+        description: image of this package
+        type: string
+    required: [freesurfer, package]
+    additionalProperties: false
 type: object
 properties:
-  subjects_dir:
-    description: FreeSurfer subject directories, one per sample
-    type: string
-  results_dir:
-    description: files of the head model go to <results_dir>/<sample>/
-    type: string
-  atlas_dir:
-    description: downloaded atlas files
-    type: string
-  atlas:
-    enum: [Schaefer17_600]
-  brain_surface:
-    enum: [pial, mid, white]
-  cortex_vertices:
-    type: integer
-    minimum: 2000
-    multipleOf: 2
-  num_scalp_vertices:
-    type: integer
-    minimum: 1000
-  threads:
-    description: threads of recon-all
-    type: integer
-    minimum: 1
-  samseg_threads:
-    description: threads of SAMSEG; one gives a repeatable result
-    type: integer
-    minimum: 1
-  aparc2aseg_threads:
-    description: threads of mri_aparc2aseg; one gives a repeatable result
-    type: integer
-    minimum: 1
-  samseg_atlas:
-    description: SAMSEG atlas; charm-combined is samseg+cc+pons+verm+charm+wmcrowns, default is SAMSEG's own
-    enum: [charm-combined, default]
   samples:
-    type: object
+    description: input <results_dir>/<sample>/<sample>.nii, with t2 also T2_<sample>.nii
+    type: [object, "null"]
     propertyNames:
       pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$"
     additionalProperties:
       type: object
       properties:
-        t1:
-          description: native T1, the input of recon-all
-          type: string
-        erase:
-          description: boxes in world mm set to zero in the T1 before SAMSEG
-          type: array
-          items:
-            type: object
-            properties:
-              x:
-                $ref: "#/$defs/interval"
-              y:
-                $ref: "#/$defs/interval"
-              z:
-                $ref: "#/$defs/interval"
-            required: [x, y, z]
-            additionalProperties: false
-      required: [t1]
+        t2:
+          type: boolean
+          default: false
+        options:
+          description: settings per sample (none yet)
+          type: object
+          additionalProperties: false
+          default: {}
       additionalProperties: false
-required: [subjects_dir, results_dir, atlas_dir, atlas, brain_surface, cortex_vertices,
-  num_scalp_vertices, threads, samseg_threads, aparc2aseg_threads, samseg_atlas,
-  samples]
+  results_dir:
+    description: files of each sample in <results_dir>/<sample>/
+    type: string
+  num_scalp_vertices:
+    type: integer
+    minimum: 1000
+  cortex_vertices:
+    description: vertices of both hemispheres of mask_brain.obj
+    type: integer
+    minimum: 2000
+    multipleOf: 2
+  brain_surface:
+    enum: [pial, mid, white]
+  atlas:
+    enum: [Schaefer17_600]
+  container:
+    type: object
+    properties:
+      engine:
+        enum: [docker, apptainer, none]
+      images:
+        $ref: "#/$defs/images"
+      apptainer_images:
+        $ref: "#/$defs/images"
+      user:
+        description: "docker only: host, root or uid:gid"
+        type: string
+      extra_args:
+        type: string
+    required: [engine, images, apptainer_images, user, extra_args]
+    additionalProperties: false
+  resources:
+    type: object
+    properties:
+      threads:
+        type: integer
+        minimum: 1
+      mem_mb:
+        type: integer
+        minimum: 1000
+    required: [threads, mem_mb]
+    additionalProperties: false
+  subjects_dir:
+    description: FreeSurfer subject directories, <subjects_dir>/<sample>
+    type: string
+  samseg_atlas:
+    description: SAMSEG atlas; charm-combined is samseg+cc+pons+verm+charm+wmcrowns, default is SAMSEG's own
+    enum: [charm-combined, default]
+  samseg_threads:
+    description: threads of SAMSEG; one gives a repeatable result
+    type: integer
+    minimum: 1
+  mni_registration:
+    description: y_ and iy_ from recon-all's SynthMorph warp or from talairach.xfm (affine)
+    enum: [synthmorph, talairach]
+  freesurfer_license:
+    description: FreeSurfer licence file; null takes FS_LICENSE of the environment (engine none)
+    type: [string, "null"]
+required: [samples, results_dir, num_scalp_vertices, cortex_vertices, brain_surface, atlas,
+  container, resources, subjects_dir, samseg_atlas, samseg_threads, mni_registration,
+  freesurfer_license]
+additionalProperties: false

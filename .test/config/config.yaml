@@ -1,0 +1,12 @@
+# For dry runs only, from the repository root:
+#   snakemake -n --configfile .test/config/config.yaml
+# The input is a 4 x 4 x 4 image of zeros: it lets the DAG resolve but is no MRI
+# scan. Keys not given here come from config/config.yaml.
+results_dir: .test/data
+subjects_dir: .test/subjects
+freesurfer_license: .test/license.txt
+samples:
+  tiny:
+    t2: false
+  tiny_t2:
+    t2: true

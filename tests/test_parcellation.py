@@ -1,4 +1,4 @@
-"""Vertex labels from an fsaverage atlas, parcels.json, labelmaps and colour tables."""
+"""Vertex labels from an fsaverage atlas, parcels.json and colour tables."""
 
 import json
 
@@ -41,7 +41,7 @@ def test_vertex_labels_nearest_on_sphere(tmp_path):
     assert atlas.names == ["Background+FreeSurfer_Defined_Medial_Wall_LH", "A_1_LH", "B_2_LH"]
 
 
-def test_parcels_entries_and_labelmap(tmp_path):
+def test_parcels_entries(tmp_path):
     write_atlas(tmp_path / "lh.annot", np.array([0, 1, 2]))
     left = parcellation.read_atlas(tmp_path / "lh.annot", "lh")
     right = parcellation.Atlas(
@@ -62,12 +62,6 @@ def test_parcels_entries_and_labelmap(tmp_path):
         ("B_2_RH", [4, 6], "RH"),
     ]
     np.testing.assert_allclose(entries[1]["Color"], np.array([120, 18, 135]) / 255)
-    labelmap = parcellation.labelmap_entries(left)
-    assert labelmap[1] == {
-        "key": 120 + 256 * 18 + 65536 * 135,
-        "name": "A_1_LH",
-        "color": (np.array([120, 18, 135]) / 255).tolist(),
-    }
     parcellation.write_json(tmp_path / "parcels.json", entries)
     assert json.loads((tmp_path / "parcels.json").read_text()) == entries
 

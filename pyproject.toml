@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mrisegmentation"
-version = "0.1.0.dev0"
-description = "Head models for cedalion from MRI segmentations"
+version = "0.2.0"
+description = "Head model files from MRI segmentations"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
@@ -18,7 +18,7 @@ mrisegmentation-freesurfer = "mrisegmentation.freesurfer.__main__:main"
 
 [project.optional-dependencies]
 workflow = ["snakemake>=8"]
-test = ["pytest"]
+test = ["pytest", "jsonschema"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mrisegmentation"]

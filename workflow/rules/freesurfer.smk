@@ -1,303 +1,387 @@
+# Rules of the FreeSurfer pipeline. FreeSurfer programs run in the official
+# FreeSurfer image, the Python steps in the package image (see run()).
+
+
+rule version_check:
+    """FreeSurfer image: stop unless it is FreeSurfer 8.2.0 or later (8.1.0 ignores
+    run_samseg --atlas); writes the build stamp."""
+    output:
+        VERSION_FILE,
+    log:
+        f"{SHARED_DIR}/logs/version_check.log",
+    shell:
+        run(
+            "freesurfer",
+            r'stamp=$(cat "$FREESURFER_HOME/build-stamp.txt"); '
+            r'version=$(echo "$stamp" | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | head -n 1); '
+            r'lowest=$(printf "%s\n%s\n" 8.2.0 "$version" | sort -V | head -n 1); '
+            r'if [ -z "$version" ] || [ "$lowest" != 8.2.0 ]; then '
+            r'echo "FreeSurfer $version ($stamp): this workflow needs 8.2.0 or later'
+            r' (8.1.0 ignores run_samseg --atlas)."; exit 1; fi; '
+            r'echo "$stamp" > {output}',
+        ) + " || (cat {log} >&2; exit 1)"
+
+
 rule recon_all:
-    """FreeSurfer image: recon-all on the native T1."""
+    """FreeSurfer image: recon-all on the input T1 (with a T2: -T2 -T2pial).
+
+    A finished subject directory (scripts/recon-all.done) is used as it is; one
+    without that file is resumed; none is created from the T1.
+    """
     input:
-        t1=lambda wildcards: SAMPLES[wildcards.sample]["t1"],
-    output:
-        [os.path.join(SUBJECT, name) for name in RECON_FILES],
-    log:
-        os.path.join(LOG_DIR, "recon_all.log"),
-    params:
-        subjects_dir=lambda wildcards, output: os.path.dirname(
-            os.path.dirname(os.path.dirname(output[0]))
+        t1=f"{SAMPLE_DIR}/{{sample}}.nii",
+        t2=lambda wildcards: (
+            [f"{RESULTS_DIR}/{wildcards.sample}/T2_{wildcards.sample}.nii"]
+            if has_t2(wildcards.sample)
+            else []
         ),
-    threads: config["threads"]
-    container:
-        FREESURFER_IMAGE
-    shell:
-        "recon-all -sd {params.subjects_dir} -s {wildcards.sample} -i {input.t1} -all"
-        " -parallel -openmp {threads} > {log} 2>&1"
-
-
-rule fsaverage_surface:
-    """FreeSurfer image: copy a surface of fsaverage out of the installation."""
+        version=VERSION_FILE,
     output:
-        os.path.join(FSAVERAGE_DIR, "surf", "{hemisphere}.{surface}"),
+        RECON_ALL_DONE,
     log:
-        os.path.join(RESULTS_DIR, "logs", "fsaverage_{hemisphere}.{surface}.log"),
-    wildcard_constraints:
-        hemisphere="lh|rh",
-        surface="sphere.reg|orig",
-    container:
-        FREESURFER_IMAGE
-    shell:
-        "cp $FREESURFER_HOME/subjects/fsaverage/surf/{wildcards.hemisphere}.{wildcards.surface}"
-        " {output} > {log} 2>&1"
-
-
-rule color_table:
-    """FreeSurfer image: copy FreeSurfer's colour table out of the installation."""
-    output:
-        COLOR_TABLE,
-    log:
-        os.path.join(RESULTS_DIR, "logs", "color_table.log"),
-    container:
-        FREESURFER_IMAGE
-    shell:
-        "cp $FREESURFER_HOME/FreeSurferColorLUT.txt {output} > {log} 2>&1"
-
-
-rule grid:
-    """Package image: native T1 on the output grid, boxes erased (input of SAMSEG)."""
-    input:
-        t1=lambda wildcards: SAMPLES[wildcards.sample]["t1"],
-    output:
-        os.path.join(WORK_DIR, "t1_grid.nii"),
-    log:
-        os.path.join(LOG_DIR, "grid.log"),
+        f"{LOG_DIR}/recon_all.log",
     params:
-        cli=CLI,
-        erase=erase_arguments,
-    container:
-        PACKAGE_IMAGE
+        subject=subject_dir,
+        new_t2=lambda wildcards, input: f" -T2 {input.t2[0]} -T2pial" if input.t2 else "",
+        resume_t2=lambda wildcards, input: " -T2pial" if input.t2 else "",
+    threads: THREADS
+    resources:
+        mem_mb=RECON_ALL_MEM_MB,
     shell:
-        "{params.cli} grid --t1 {input.t1} --out {output} {params.erase} > {log} 2>&1"
+        run(
+            "freesurfer",
+            "set -e; "
+            "if [ -e {params.subject}/scripts/recon-all.done ]; then "
+            "echo recon-all finished before: {params.subject} is used as it is; "
+            "elif [ -e {params.subject} ]; then "
+            f"recon-all -sd {SUBJECTS_DIR} -s {{wildcards.sample}} -all{{params.resume_t2}}"
+            " -parallel -openmp {threads}; "
+            f"else recon-all -sd {SUBJECTS_DIR} -s {{wildcards.sample}} -i {{input.t1}}"
+            "{params.new_t2} -all -parallel -openmp {threads}; fi; "
+            "date > {output}",
+        )
 
 
 rule samseg:
-    """FreeSurfer image: SAMSEG on the T1 on the output grid, with the atlas of
-    ``samseg_atlas``.
+    """FreeSurfer image: SAMSEG on the input T1, with the atlas of samseg_atlas.
 
     The OpenMP and linear algebra thread counts are set to the rule's threads, so
     the segmentation does not depend on the executor's environment.
     """
     input:
-        os.path.join(WORK_DIR, "t1_grid.nii"),
+        t1=f"{SAMPLE_DIR}/{{sample}}.nii",
+        version=VERSION_FILE,
     output:
-        os.path.join(WORK_DIR, "samseg", "seg.mgz"),
+        SAMSEG,
     log:
-        os.path.join(LOG_DIR, "samseg.log"),
+        f"{LOG_DIR}/samseg.log",
     params:
         folder=folder_of,
         atlas=samseg_atlas_argument(),
     threads: config["samseg_threads"]
-    container:
-        FREESURFER_IMAGE
+    resources:
+        mem_mb=MEM_MB,
     shell:
-        "OMP_NUM_THREADS={threads} GOTO_NUM_THREADS={threads} OPENBLAS_NUM_THREADS={threads}"
-        " MKL_NUM_THREADS={threads} VECLIB_MAXIMUM_THREADS={threads}"
-        " NUMEXPR_NUM_THREADS={threads}"
-        " run_samseg -i {input} -o {params.folder} --threads {threads}{params.atlas} > {log} 2>&1"
+        run(
+            "freesurfer",
+            "export OMP_NUM_THREADS={threads} GOTO_NUM_THREADS={threads}"
+            " OPENBLAS_NUM_THREADS={threads} MKL_NUM_THREADS={threads}"
+            " VECLIB_MAXIMUM_THREADS={threads} NUMEXPR_NUM_THREADS={threads}; "
+            "run_samseg -i {input.t1} -o {params.folder} --threads {threads}{params.atlas}",
+        )
 
 
-rule masks:
-    """Package image: six tissue masks from aseg, ribbon and SAMSEG."""
+rule color_table:
+    """FreeSurfer image: FreeSurfer's colour table."""
     input:
-        recon=[os.path.join(SUBJECT, name) for name in RECON_FILES],
-        samseg=os.path.join(WORK_DIR, "samseg", "seg.mgz"),
-        grid=os.path.join(WORK_DIR, "t1_grid.nii"),
+        VERSION_FILE,
     output:
-        [os.path.join(SAMPLE_DIR, f"mask_{tissue}.nii") for tissue in TISSUES],
+        COLOR_TABLE,
     log:
-        os.path.join(LOG_DIR, "masks.log"),
-    params:
-        out_dir=folder_of,
-        cli=CLI,
-        subject=subject_dir,
-        atlas=config["samseg_atlas"],
-    container:
-        PACKAGE_IMAGE
+        f"{SHARED_DIR}/logs/color_table.log",
     shell:
-        "{params.cli} masks --subject-dir {params.subject} --samseg {input.samseg}"
-        " --samseg-atlas {params.atlas} --grid {input.grid} --out-dir {params.out_dir}"
-        " > {log} 2>&1"
-
-
-rule surfaces:
-    """Package image: scalp, reduced cortex and inflated cortex as OBJ files."""
-    input:
-        recon=[os.path.join(SUBJECT, name) for name in RECON_FILES],
-        masks=[os.path.join(SAMPLE_DIR, f"mask_{tissue}.nii") for tissue in TISSUES],
-    output:
-        scalp=os.path.join(SAMPLE_DIR, "mask_scalp.obj"),
-        brain=os.path.join(SAMPLE_DIR, "mask_brain.obj"),
-        inflated=os.path.join(SAMPLE_DIR, "cortex_inflated.obj"),
-        cortex=[os.path.join(SAMPLE_DIR, f"cortex_{name}.obj") for name in ("pial", "mid", "white")],
-        subset=os.path.join(SAMPLE_DIR, "cortex_subset.json"),
-    log:
-        os.path.join(LOG_DIR, "surfaces.log"),
-    params:
-        masks_dir=lambda wildcards, input: os.path.dirname(input.masks[0]),
-        out_dir=folder_of,
-        cli=CLI,
-        subject=subject_dir,
-        brain_surface=config["brain_surface"],
-        cortex_vertices=config["cortex_vertices"],
-        num_scalp_vertices=config["num_scalp_vertices"],
-    container:
-        PACKAGE_IMAGE
-    shell:
-        "{params.cli} surfaces --subject-dir {params.subject} --masks-dir {params.masks_dir}"
-        " --out-dir {params.out_dir} --brain-surface {params.brain_surface}"
-        " --cortex-vertices {params.cortex_vertices}"
-        " --num-scalp-vertices {params.num_scalp_vertices} > {log} 2>&1"
+        run("freesurfer", "cp $FREESURFER_HOME/FreeSurferColorLUT.txt {output}")
 
 
 rule atlas:
-    """Package image: download the atlas annotations, checked by SHA256."""
+    """Package image: the atlas annotations, from the image or downloaded, checked by SHA256."""
     output:
-        [os.path.join(ATLAS_DIR, f"{hemisphere}.{ATLAS_FILE_NAME}") for hemisphere in ("lh", "rh")],
+        [f"{ATLAS_DIR}/{hemisphere}.{ATLAS_FILE_NAME}" for hemisphere in HEMISPHERES],
     log:
-        os.path.join(RESULTS_DIR, "logs", "atlas.log"),
+        f"{SHARED_DIR}/logs/atlas.log",
     params:
-        cli=CLI,
-        atlas=config["atlas"],
         out_dir=folder_of,
-    container:
-        PACKAGE_IMAGE
     shell:
-        "{params.cli} atlas --atlas {params.atlas} --out-dir {params.out_dir} > {log} 2>&1"
-
-
-rule subject_links:
-    """Package image: a subjects directory of the sample's own, with links to the
-    subject's files and to fsaverage and an empty ``label/``, so that FreeSurfer's
-    programs write nothing into the subject directory."""
-    input:
-        recon=[os.path.join(SUBJECT, name) for name in RECON_FILES],
-        fsaverage=FSAVERAGE_SURFACES,
-    output:
-        links=[os.path.join(LINKED_SUBJECT, name) for name in LINKED_FILES],
-        fsaverage=[
-            os.path.join(LINKED_SUBJECTS_DIR, "fsaverage", "surf", os.path.basename(path))
-            for path in FSAVERAGE_SURFACES
-        ],
-    log:
-        os.path.join(LOG_DIR, "subject_links.log"),
-    params:
-        cli=CLI,
-        subject=subject_dir,
-        fsaverage=lambda wildcards, input: os.path.dirname(os.path.dirname(input.fsaverage[0])),
-        out_dir=lambda wildcards, output: linked_subjects_dir(output.links[0]),
-    container:
-        PACKAGE_IMAGE
-    shell:
-        "{params.cli} subject-links --subject-dir {params.subject} --name {wildcards.sample}"
-        " --fsaverage-dir {params.fsaverage} --out-dir {params.out_dir} > {log} 2>&1"
+        run("package", f"{CLI} atlas --atlas {ATLAS} --out-dir {{params.out_dir}}")
 
 
 rule surf2surf:
     """FreeSurfer image: the atlas annotation mapped from fsaverage onto the subject
     (each subject vertex takes the label of the nearest fsaverage vertex on the
-    registered spheres)."""
+    registered spheres), written outside the subject directory."""
     input:
-        links=rules.subject_links.output,
-        annot=os.path.join(ATLAS_DIR, f"{{hemisphere}}.{ATLAS_FILE_NAME}"),
+        recon=RECON_ALL_DONE,
+        annot=f"{ATLAS_DIR}/{{hemisphere}}.{ATLAS_FILE_NAME}",
+        version=VERSION_FILE,
     output:
         SUBJECT_ANNOT,
     log:
-        os.path.join(LOG_DIR, f"surf2surf_{{hemisphere}}.{config['atlas']}.log"),
-    wildcard_constraints:
-        hemisphere="lh|rh",
-    params:
-        subjects_dir=lambda wildcards, output: linked_subjects_dir(output[0]),
-    container:
-        FREESURFER_IMAGE
+        f"{LOG_DIR}/surf2surf_{{hemisphere}}.{ATLAS}.log",
     shell:
-        "mri_surf2surf --sd {params.subjects_dir} --srcsubject fsaverage"
-        " --trgsubject {wildcards.sample} --hemi {wildcards.hemisphere}"
-        " --sval-annot {input.annot} --tval {output} > {log} 2>&1"
+        run(
+            "freesurfer",
+            f"if [ ! -e {SUBJECTS_DIR}/fsaverage/surf/{{wildcards.hemisphere}}.sphere.reg ]; then"
+            f" echo fsaverage is missing in {SUBJECTS_DIR}: recon-all -all links it there; exit 1;"
+            " fi; "
+            f"mri_surf2surf --sd {SUBJECTS_DIR} --srcsubject fsaverage"
+            " --trgsubject {wildcards.sample} --hemi {wildcards.hemisphere}"
+            " --sval-annot {input.annot} --tval {output}",
+        )
 
 
-rule aparc2aseg:
-    """FreeSurfer image: labelled volume of the subject annotation and aseg on the
-    conformed grid (cortex voxels of ribbon.mgz take the label of the nearest white
-    or pial vertex of either hemisphere)."""
+rule ribbon_cortex:
+    """Package image: a copy of aseg.mgz with ribbon.mgz's cortex (3, 42) where aseg
+    says CSF outside the brain (24), written outside the subject directory."""
     input:
-        links=rules.subject_links.output,
-        annots=expand(SUBJECT_ANNOT, hemisphere=("lh", "rh"), allow_missing=True),
+        recon=RECON_ALL_DONE,
     output:
-        CONFORMED_PARCELLATION,
+        ASEG_RIBBON_CORTEX,
     log:
-        os.path.join(LOG_DIR, f"aparc2aseg.{config['atlas']}.log"),
+        f"{LOG_DIR}/ribbon_cortex.log",
     params:
-        subjects_dir=lambda wildcards, input: linked_subjects_dir(input.links[0]),
-        atlas=config["atlas"],
-    threads: config["aparc2aseg_threads"]
-    container:
-        FREESURFER_IMAGE
+        subject=subject_dir,
     shell:
-        "mri_aparc2aseg --sd {params.subjects_dir} --s {wildcards.sample} --annot {params.atlas}"
-        " --o {output} --threads {threads} > {log} 2>&1"
+        run(
+            "package",
+            f"{CLI} ribbon-cortex --aseg {{params.subject}}/mri/aseg.mgz"
+            " --ribbon {params.subject}/mri/ribbon.mgz --out {output}",
+        )
 
 
-rule parcels:
-    """Package image: parcels.json and labelmaps on the reduced cortex, from the
-    subject annotation."""
+rule surf2volseg:
+    """FreeSurfer image: aseg with the atlas parcels on the conformed grid, by the
+    call that makes recon-all's aparc+aseg.mgz, with the atlas annotations and the
+    aseg of ribbon_cortex."""
     input:
-        subject_annots=expand(SUBJECT_ANNOT, hemisphere=("lh", "rh"), allow_missing=True),
+        recon=RECON_ALL_DONE,
+        aseg=ASEG_RIBBON_CORTEX,
+        annots=expand(SUBJECT_ANNOT, hemisphere=HEMISPHERES, allow_missing=True),
+        version=VERSION_FILE,
+    output:
+        SURF2VOLSEG,
+    log:
+        f"{LOG_DIR}/surf2volseg.{ATLAS}.log",
+    params:
+        subject=subject_dir,
+    threads: THREADS
+    resources:
+        mem_mb=MEM_MB,
+    shell:
+        run(
+            "freesurfer",
+            "s={params.subject}; "
+            "mri_surf2volseg --o {output} --label-cortex --i {input.aseg} --threads {threads}"
+            " --lh-annot {input.annots[0]} 1000 --lh-cortex-mask $s/label/lh.cortex.label"
+            " --lh-white $s/surf/lh.white --lh-pial $s/surf/lh.pial"
+            " --rh-annot {input.annots[1]} 2000 --rh-cortex-mask $s/label/rh.cortex.label"
+            " --rh-white $s/surf/rh.white --rh-pial $s/surf/rh.pial",
+        )
+
+
+rule medial_wall:
+    """Package image: the medial-wall code of the hemisphere (1000, 2000) where the
+    input of mri_surf2volseg says cortex and its output 0."""
+    input:
+        aseg=ASEG_RIBBON_CORTEX,
+        labels=SURF2VOLSEG,
+    output:
+        LABELS_CONFORMED,
+    log:
+        f"{LOG_DIR}/medial_wall.{ATLAS}.log",
+    shell:
+        run(
+            "package",
+            f"{CLI} medial-wall --cortex-input {{input.aseg}} --labels {{input.labels}}"
+            " --out {output}",
+        )
+
+
+rule transfer:
+    """Package image: the labelled volume moved from the conformed grid onto the grid
+    of the input T1, the tissue of each voxel first, then its label among the labels
+    of that tissue (trilinear votes, cubic B-spline vote at ties)."""
+    input:
+        labels=LABELS_CONFORMED,
+        t1=f"{SAMPLE_DIR}/{{sample}}.nii",
         annots=rules.atlas.output,
-        subset=os.path.join(SAMPLE_DIR, "cortex_subset.json"),
     output:
-        parcels=os.path.join(SAMPLE_DIR, "parcels.json"),
-        labelmaps=[os.path.join(SAMPLE_DIR, name) for name in LABELMAPS],
+        LABELS,
     log:
-        os.path.join(LOG_DIR, "parcels.log"),
+        f"{LOG_DIR}/transfer.{ATLAS}.log",
     params:
-        cli=CLI,
-        subject_annot_dir=lambda wildcards, input: os.path.dirname(input.subject_annots[0]),
         annot_dir=lambda wildcards, input: os.path.dirname(input.annots[0]),
-        atlas=config["atlas"],
-        out_dir=folder_of,
-    container:
-        PACKAGE_IMAGE
+    resources:
+        mem_mb=MEM_MB,
     shell:
-        "{params.cli} parcels --subject-annot-dir {params.subject_annot_dir}"
-        " --subset {input.subset} --annot-dir {params.annot_dir} --atlas {params.atlas}"
-        " --out-dir {params.out_dir} > {log} 2>&1"
+        run(
+            "package",
+            f"{CLI} transfer --labels {{input.labels}} --image {{input.t1}}"
+            f" --annot-dir {{params.annot_dir}} --atlas {ATLAS} --out {{output}}",
+        )
 
 
-rule parcellation:
-    """Package image: the labelled volume on the output grid, consistent with the
-    gray and white masks, and its colour table."""
+rule masks:
+    """Package image: six tissue masks from the labelled volume and SAMSEG, and the
+    labelled volume inside the gray and white masks with its colour table."""
     input:
-        volume=CONFORMED_PARCELLATION,
-        masks=[os.path.join(SAMPLE_DIR, f"mask_{tissue}.nii") for tissue in TISSUES],
+        t1=f"{SAMPLE_DIR}/{{sample}}.nii",
+        labels=LABELS,
+        samseg=SAMSEG,
         annots=rules.atlas.output,
         color_table=COLOR_TABLE,
     output:
-        PARCELLATION_FILES,
+        masks=[f"{SEG_DIR}/mask_{tissue}.nii" for tissue in TISSUES],
+        labelled=[f"{SEG_DIR}/parcellation_{ATLAS}.nii", f"{SEG_DIR}/parcellation_{ATLAS}_lut.txt"],
     log:
-        os.path.join(LOG_DIR, f"parcellation.{config['atlas']}.log"),
+        f"{LOG_DIR}/masks.log",
     params:
-        cli=CLI,
-        masks_dir=lambda wildcards, input: os.path.dirname(input.masks[0]),
-        annot_dir=lambda wildcards, input: os.path.dirname(input.annots[0]),
-        atlas=config["atlas"],
         out_dir=folder_of,
-    container:
-        PACKAGE_IMAGE
+        annot_dir=lambda wildcards, input: os.path.dirname(input.annots[0]),
+        samseg_atlas=config["samseg_atlas"],
+    resources:
+        mem_mb=MEM_MB,
     shell:
-        "{params.cli} parcellation --volume {input.volume} --masks-dir {params.masks_dir}"
-        " --annot-dir {params.annot_dir} --color-table {input.color_table}"
-        " --atlas {params.atlas} --out-dir {params.out_dir} > {log} 2>&1"
+        run(
+            "package",
+            f"{CLI} masks --image {{input.t1}} --labels {{input.labels}}"
+            " --samseg {input.samseg} --samseg-atlas {params.samseg_atlas}"
+            f" --annot-dir {{params.annot_dir}} --atlas {ATLAS}"
+            " --color-table {input.color_table} --out-dir {params.out_dir}",
+        )
+
+
+rule surfaces:
+    """Package image: scalp, reduced cortex and inflated cortex as OBJ files."""
+    input:
+        recon=RECON_ALL_DONE,
+        masks=[f"{SEG_DIR}/mask_{tissue}.nii" for tissue in TISSUES],
+    output:
+        scalp=f"{SEG_DIR}/mask_scalp.obj",
+        brain=f"{SEG_DIR}/mask_brain.obj",
+        inflated=f"{SEG_DIR}/cortex_inflated.obj",
+        cortex=[f"{SEG_DIR}/cortex_{name}.obj" for name in ("pial", "mid", "white")],
+        subset=CORTEX_SUBSET,
+    log:
+        f"{LOG_DIR}/surfaces.log",
+    params:
+        masks_dir=lambda wildcards, input: os.path.dirname(input.masks[0]),
+        out_dir=folder_of,
+        subject=subject_dir,
+        brain_surface=config["brain_surface"],
+        cortex_vertices=config["cortex_vertices"],
+        num_scalp_vertices=config["num_scalp_vertices"],
+    resources:
+        mem_mb=MEM_MB,
+    shell:
+        run(
+            "package",
+            f"{CLI} surfaces --subject-dir {{params.subject}} --masks-dir {{params.masks_dir}}"
+            " --out-dir {params.out_dir} --subset-out {output.subset}"
+            " --brain-surface {params.brain_surface}"
+            " --cortex-vertices {params.cortex_vertices}"
+            " --num-scalp-vertices {params.num_scalp_vertices}",
+        )
+
+
+rule parcels:
+    """Package image: parcels.json on the reduced cortex, from the subject annotation."""
+    input:
+        subject_annots=expand(SUBJECT_ANNOT, hemisphere=HEMISPHERES, allow_missing=True),
+        annots=rules.atlas.output,
+        subset=CORTEX_SUBSET,
+    output:
+        f"{SEG_DIR}/parcels.json",
+    log:
+        f"{LOG_DIR}/parcels.log",
+    params:
+        subject_annot_dir=lambda wildcards, input: os.path.dirname(input.subject_annots[0]),
+        annot_dir=lambda wildcards, input: os.path.dirname(input.annots[0]),
+        out_dir=folder_of,
+    shell:
+        run(
+            "package",
+            f"{CLI} parcels --subject-annot-dir {{params.subject_annot_dir}}"
+            " --subset {input.subset} --annot-dir {params.annot_dir}"
+            f" --atlas {ATLAS} --out-dir {{params.out_dir}}",
+        )
+
+
+rule mni152_warps:
+    """FreeSurfer image: recon-all's SynthMorph warps to MNI152 as RAS displacement fields."""
+    input:
+        recon=RECON_ALL_DONE,
+        version=VERSION_FILE,
+    output:
+        warp=temp(WARPS["warp"]),
+        inverse_warp=temp(WARPS["inverse_warp"]),
+    log:
+        f"{LOG_DIR}/mni152_warps.log",
+    params:
+        warp=lambda wildcards: f"{subject_dir(wildcards)}/{SYNTHMORPH_DIR}/warp.to.mni152.1.0mm.1.0mm",
+    resources:
+        mem_mb=MEM_MB,
+    shell:
+        run(
+            "freesurfer",
+            "if [ ! -e {params.warp}.nii.gz ]; then"
+            " echo no SynthMorph warp {params.warp}.nii.gz: use mni_registration talairach;"
+            " exit 1; fi; "
+            "mri_warp_convert --infswarp {params.warp}.nii.gz --outras {output.warp} && "
+            "mri_warp_convert --infswarp {params.warp}.inv.nii.gz --outras {output.inverse_warp}",
+        )
 
 
 rule deformations:
-    """Package image: SPM-format y_ and iy_ from talairach.xfm."""
+    """Package image: SPM-format y_ and iy_ of the registration mni_registration."""
     input:
-        recon=[os.path.join(SUBJECT, name) for name in RECON_FILES],
-        masks=[os.path.join(SAMPLE_DIR, f"mask_{tissue}.nii") for tissue in TISSUES],
+        unpack(deformation_inputs),
+        masks=[f"{SEG_DIR}/mask_{tissue}.nii" for tissue in TISSUES],
     output:
-        y=os.path.join(SAMPLE_DIR, "y_{sample}.nii"),
-        iy=os.path.join(SAMPLE_DIR, "iy_{sample}.nii"),
+        y=f"{SEG_DIR}/y_{{sample}}.nii",
+        iy=f"{SEG_DIR}/iy_{{sample}}.nii",
     log:
-        os.path.join(LOG_DIR, "deformations.log"),
+        f"{LOG_DIR}/deformations.log",
     params:
         masks_dir=lambda wildcards, input: os.path.dirname(input.masks[0]),
-        cli=CLI,
-        subject=subject_dir,
-    container:
-        PACKAGE_IMAGE
+        registration=MNI_REGISTRATION,
+        sources=deformation_arguments,
+    resources:
+        mem_mb=MEM_MB,
     shell:
-        "{params.cli} deformations --subject-dir {params.subject} --masks-dir {params.masks_dir}"
-        " --y-out {output.y} --iy-out {output.iy} > {log} 2>&1"
+        run(
+            "package",
+            f"{CLI} deformations --registration {{params.registration}} {{params.sources}}"
+            " --masks-dir {params.masks_dir} --y-out {output.y} --iy-out {output.iy}",
+        )
+
+
+rule segmentation_json:
+    """Package image: segmentation.json (format version, pipeline and its version,
+    FreeSurfer version of the subject directory, SAMSEG atlas, MNI152 registration
+    and template space)."""
+    input:
+        recon=RECON_ALL_DONE,
+    output:
+        f"{SEG_DIR}/segmentation.json",
+    log:
+        f"{LOG_DIR}/segmentation_json.log",
+    params:
+        subject=subject_dir,
+        samseg_atlas=config["samseg_atlas"],
+    shell:
+        run(
+            "package",
+            f"{CLI} segmentation-json --subject-dir {{params.subject}}"
+            " --samseg-atlas {params.samseg_atlas}"
+            f" --mni-registration {MNI_REGISTRATION} --out {{output}}",
+        )

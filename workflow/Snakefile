@@ -1,55 +1,30 @@
-"""Development workflow of the FreeSurfer path: T1 to the files of a head model.
+"""FreeSurfer segmentation pipeline: a T1 to the files of a head model on its grid.
 
     snakemake -n -p --configfile <config>   # dry run
     snakemake --cores 4 --configfile <config>
 
-Every rule names in its docstring the image that runs it in production: the
-official FreeSurfer image for FreeSurfer programs, the package's own image for
-the Python steps. Here all rules run in the local environment.
+Input per sample: <results_dir>/<sample>/<sample>.nii (and T2_<sample>.nii with
+t2: true). Output: <results_dir>/<sample>/segmentation/, every volume on the grid of
+the input T1; intermediate files in <results_dir>/<sample>/freesurfer/. Keys left
+out of the given config take the values of config/config.yaml.
 """
 
-import os
-import re
-
-from snakemake.utils import min_version, validate
+from snakemake.utils import min_version
 
 min_version("8.0")
 
 
-configfile: os.path.join(workflow.basedir, "..", "config", "config.yaml")
-
-
-validate(config, os.path.join(workflow.basedir, "schemas", "config.schema.yaml"))
-
 include: "rules/common.smk"
-
-
-wildcard_constraints:
-    sample="|".join(map(re.escape, SAMPLES)) or "no_samples",
 
 
 localrules:
     all,
-    head_model_files,
-    parcellations,
 
 
 rule all:
-    """Head model files and labelled volumes of every sample."""
+    """The segmentation folder of every sample."""
     input:
-        [path for sample in SAMPLES for path in contract(sample) + parcellation_files(sample)],
-
-
-rule head_model_files:
-    """The files that cedalion's head model workflow reads."""
-    input:
-        [path for sample in SAMPLES for path in contract(sample)],
-
-
-rule parcellations:
-    """The labelled volume of the atlas and its colour table."""
-    input:
-        [path for sample in SAMPLES for path in parcellation_files(sample)],
+        [path for sample in SAMPLES for path in segmentation_files(sample)],
 
 
 include: "rules/freesurfer.smk"

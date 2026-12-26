@@ -1,9 +1,9 @@
-"""Volumes of the FreeSurfer path: output grid, label transfer and tissue masks.
+"""Volumes of the FreeSurfer path: label transfer and tissue masks.
 
-The output grid has the direction cosines and the field of view of the native T1
-and 1 mm voxels. FreeSurfer's volumes on its conformed grid (``aseg.mgz``,
-``ribbon.mgz``) are transferred onto it once; the extracerebral backend (SAMSEG)
-runs on the T1 resampled to it, so its labels need no transfer.
+Every volume lies on the grid of the input T1. FreeSurfer's labelled volume (``aseg``
+with the atlas parcels, from ``mri_surf2volseg``) is moved from the conformed grid
+onto that grid by :func:`transfer_tissue_then_label`; SAMSEG runs on the input T1
+itself.
 """
 
 from collections.abc import Iterable, Mapping
@@ -11,14 +11,12 @@ from dataclasses import dataclass
 
 import nibabel as nib
 import numpy as np
-from scipy import ndimage, spatial
+from scipy import ndimage
 
 TISSUES = ("air", "skin", "bone", "csf", "gray", "white")
 
-# Spacing within this of 1 mm counts as 1 mm.
-SPACING_TOLERANCE = 1e-6
-# Output voxels per block of the label transfer.
-TRANSFER_BLOCK = 1 << 20
+# Voxels per block of the computations over a whole grid.
+BLOCK = 1 << 20
 # Source coordinates within this many voxels outside the source lie on its edge.
 EDGE_TOLERANCE = 1e-3
 
@@ -38,50 +36,11 @@ class Grid:
     def size(self) -> int:
         return int(np.prod(self.shape))
 
-    @property
-    def spacing(self) -> tuple[float, float, float]:
-        return tuple(float(n) for n in np.linalg.norm(self.affine[:3, :3], axis=0))
-
-    @property
-    def voxel_volume(self) -> float:
-        return float(abs(np.linalg.det(self.affine[:3, :3])))
-
     def world(self, ijk: np.ndarray) -> np.ndarray:
         return ijk @ self.affine[:3, :3].T + self.affine[:3, 3]
 
-
-def output_grid(native: Grid, spacing: float = 1.0) -> Grid:
-    """Grid with the direction cosines and field of view of ``native``.
-
-    The voxels are ``spacing`` mm wide. Along an axis whose native spacing is
-    already ``spacing``, the native voxel centres are kept; along the others the
-    output covers the native field of view and shares its centre. A native grid
-    with ``spacing`` mm voxels is returned unchanged.
-
-    Args:
-        native: The grid of the native T1.
-        spacing: Voxel size of the output grid in mm.
-
-    Returns:
-        The output grid.
-    """
-    linear = native.affine[:3, :3]
-    native_spacing = np.linalg.norm(linear, axis=0)
-    if np.allclose(native_spacing, spacing, rtol=0, atol=SPACING_TOLERANCE):
-        return native
-    native_shape = np.array(native.shape, float)
-    extent = native_shape * native_spacing
-    shape = np.where(
-        np.isclose(native_spacing, spacing, rtol=0, atol=SPACING_TOLERANCE),
-        native_shape,
-        np.ceil(extent / spacing - SPACING_TOLERANCE),
-    ).astype(int)
-    directions = linear / native_spacing
-    centre = native.world((native_shape - 1) / 2)
-    affine = np.eye(4)
-    affine[:3, :3] = directions * spacing
-    affine[:3, 3] = centre - affine[:3, :3] @ ((shape - 1) / 2)
-    return Grid(tuple(int(n) for n in shape), affine)
+    def same_as(self, other: "Grid", atol: float = 1e-4) -> bool:
+        return self.shape == other.shape and np.allclose(self.affine, other.affine, atol=atol)
 
 
 def source_coordinates(target: Grid, source: Grid, ijk: np.ndarray) -> np.ndarray:
@@ -102,88 +61,6 @@ def source_coordinates(target: Grid, source: Grid, ijk: np.ndarray) -> np.ndarra
 def grid_indices(grid: Grid, start: int, stop: int) -> np.ndarray:
     """Voxel indices of the C-order flat indices start..stop-1, shape (N, 3)."""
     return np.column_stack(np.unravel_index(np.arange(start, stop), grid.shape)).astype(np.float64)
-
-
-def resample_image(data: np.ndarray, source: Grid, target: Grid, order: int = 1) -> np.ndarray:
-    """Intensities of ``data`` on ``target``; spline of ``order``, zero outside.
-
-    Args:
-        data: Image on ``source``.
-        source: Grid of ``data``.
-        target: Grid to sample on.
-        order: Spline order of :func:`scipy.ndimage.map_coordinates`.
-
-    Returns:
-        float32 array of the target shape.
-    """
-    if source.shape == target.shape and np.allclose(source.affine, target.affine):
-        return np.asarray(data, dtype=np.float32)
-    data = np.asarray(data, dtype=np.float32)
-    out = np.empty(target.size, dtype=np.float32)
-    for start in range(0, target.size, TRANSFER_BLOCK):
-        stop = min(start + TRANSFER_BLOCK, target.size)
-        coords = source_coordinates(target, source, grid_indices(target, start, stop))
-        out[start:stop] = ndimage.map_coordinates(
-            data, coords.T, order=order, mode="constant", cval=0.0
-        )
-    return out.reshape(target.shape)
-
-
-def voxels_in_box(grid: Grid, box: Mapping[str, Iterable[float]]) -> np.ndarray:
-    """Boolean volume of the voxels whose centre lies in a box in world mm.
-
-    Args:
-        grid: The grid.
-        box: ``{"x": [low, high], "y": [...], "z": [...]}``, bounds included.
-    """
-    bounds = np.array([sorted(box[axis]) for axis in "xyz"], float)
-    inside = np.zeros(grid.size, dtype=bool)
-    for start in range(0, grid.size, TRANSFER_BLOCK):
-        stop = min(start + TRANSFER_BLOCK, grid.size)
-        world = grid.world(grid_indices(grid, start, stop))
-        inside[start:stop] = np.all((world >= bounds[:, 0]) & (world <= bounds[:, 1]), axis=1)
-    return inside.reshape(grid.shape)
-
-
-def erase_boxes(
-    data: np.ndarray, grid: Grid, boxes: Iterable[Mapping[str, Iterable[float]]]
-) -> list[int]:
-    """Set the voxels of boxes in world mm to zero, in place.
-
-    Returns:
-        The number of non-zero voxels each box changed.
-
-    Raises:
-        ValueError: If a box holds no voxel centre or changes no voxel.
-    """
-    changed = []
-    for box in boxes:
-        inside = voxels_in_box(grid, box)
-        if not inside.any():
-            raise ValueError(f"erase box {dict(box)} holds no voxel centre of the grid.")
-        count = int(np.count_nonzero(data[inside]))
-        if count == 0:
-            raise ValueError(f"erase box {dict(box)} changes no voxel.")
-        data[inside] = 0
-        changed.append(count)
-    return changed
-
-
-def t1_on_output_grid(
-    t1: nib.spatialimages.SpatialImage,
-    boxes: Iterable[Mapping[str, Iterable[float]]] = (),
-    spacing: float = 1.0,
-) -> tuple[nib.Nifti1Image, list[int]]:
-    """The native T1 resampled (trilinear) to the output grid, boxes erased.
-
-    Returns:
-        The float32 image on the output grid and the voxels each box changed.
-    """
-    native = Grid.of(t1)
-    grid = output_grid(native, spacing)
-    data = resample_image(np.asarray(t1.dataobj, dtype=np.float32), native, grid, order=1)
-    changed = erase_boxes(data, grid, boxes)
-    return nifti(data, grid), changed
 
 
 def _linear_weights(fraction: np.ndarray) -> np.ndarray:
@@ -281,8 +158,8 @@ def transfer_labels(
     labels = np.asarray(labels)
     out = np.empty(target.size, dtype=labels.dtype)
     stats = {"ties": 0, "unresolved": 0}
-    for start in range(0, target.size, TRANSFER_BLOCK):
-        stop = min(start + TRANSFER_BLOCK, target.size)
+    for start in range(0, target.size, BLOCK):
+        stop = min(start + BLOCK, target.size)
         coords = source_coordinates(target, source, grid_indices(target, start, stop))
         base = np.floor(coords).astype(np.int64)
         fraction = coords - base
@@ -350,8 +227,8 @@ def transfer_labels_within_tissues(
     voxels = np.flatnonzero(target_tissue)
     stats = {"voxels": len(voxels), "other_tissue_largest": 0, "without_label": 0}
     stats |= {"ties": 0, "unresolved": 0}
-    for start in range(0, len(voxels), TRANSFER_BLOCK):
-        chunk = voxels[start : start + TRANSFER_BLOCK]
+    for start in range(0, len(voxels), BLOCK):
+        chunk = voxels[start : start + BLOCK]
         tissue = target_tissue[chunk][:, None]
         ijk = np.column_stack(np.unravel_index(chunk, target.shape)).astype(np.float64)
         coords = source_coordinates(target, source, ijk)
@@ -382,52 +259,56 @@ def transfer_labels_within_tissues(
     return out.reshape(target.shape), stats
 
 
-def fill_from_nearest_of_tissue(
-    labels: np.ndarray, tissue: np.ndarray, spacing: Iterable[float], background: int = 0
-) -> tuple[np.ndarray, int]:
-    """Voxels of a tissue left at ``background`` take the label of the nearest
-    labelled voxel of the same tissue.
+def transfer_tissue_then_label(
+    labels: np.ndarray,
+    source: Grid,
+    target: Grid,
+    label_tissue: Mapping[int, int],
+    background: int = 0,
+) -> tuple[np.ndarray, dict[str, int]]:
+    """A label volume moved onto another grid, the tissue of each voxel decided first.
 
-    Distances are Euclidean in mm through ``spacing``. Among equally near voxels
-    the first in C order of the grid wins. Only labels present before the fill are
-    copied, so the result does not depend on the order of the filled voxels.
-
-    Args:
-        labels: Label volume.
-        tissue: Tissue code per voxel of ``labels`` (0: none).
-        spacing: Voxel size along each axis in mm.
-        background: Label of unlabelled voxels.
+    The tissue of a target voxel is the vote of :func:`transfer_labels` over the
+    source with every label replaced by its tissue (``label_tissue``, which must
+    cover every label of ``labels`` and ``background``). The voxel then takes,
+    among the labels of that tissue, the one with the largest weight
+    (:func:`transfer_labels_within_tissues`). The tissue of a voxel therefore does
+    not depend on how a tissue is split into labels.
 
     Returns:
-        The filled label volume and the number of voxels filled.
+        The label volume on ``target`` and counts: ``tissue_ties`` and
+        ``tissue_unresolved`` of the tissue vote, ``ties``, ``unresolved`` and
+        ``other_tissue_largest`` of the label vote.
 
     Raises:
-        ValueError: If a tissue has unlabelled voxels but no labelled one.
+        ValueError: If a label has no tissue code or a tissue code is 0.
+        RuntimeError: If a voxel's tissue has no label among its eight neighbours.
     """
-    spacing = np.asarray(tuple(spacing), np.float64)
-    out = np.array(labels, copy=True)
-    flat_labels, flat_tissue = out.ravel(), np.asarray(tissue).ravel()
-    unlabelled = (flat_tissue != 0) & (flat_labels == background)
-    filled = 0
-    for code in np.unique(flat_tissue[unlabelled]):
-        empty = np.flatnonzero(unlabelled & (flat_tissue == code))
-        known = np.flatnonzero((flat_tissue == code) & (flat_labels != background))
-        if len(known) == 0:
-            raise ValueError(f"tissue {code} has no labelled voxel to fill from")
-        known_ijk = np.column_stack(np.unravel_index(known, labels.shape))
-        empty_ijk = np.column_stack(np.unravel_index(empty, labels.shape))
-        tree = spatial.cKDTree(known_ijk * spacing)
-        nearest, _ = tree.query(empty_ijk * spacing)
-        candidates = tree.query_ball_point(
-            empty_ijk * spacing, nearest * (1 + 1e-9) + 1e-9, return_sorted=True
-        )
-        for voxel, ijk, rows in zip(empty, empty_ijk, candidates, strict=True):
-            rows = np.asarray(rows)
-            squared = np.sum(((known_ijk[rows] - ijk) * spacing) ** 2, axis=1)
-            closest = rows[squared == squared.min()]
-            flat_labels[voxel] = flat_labels[known[closest.min()]]
-        filled += len(empty)
-    return out, filled
+    labels = np.asarray(labels)
+    present = np.unique(labels).tolist()
+    missing = sorted((set(present) | {background}) - set(label_tissue))
+    if missing:
+        raise ValueError(f"labels without a tissue code: {missing}")
+    if 0 in label_tissue.values():
+        raise ValueError("tissue code 0 is reserved for voxels without a tissue")
+    lookup = np.zeros(max(max(present), background) + 1, np.uint8)
+    for label in {*present, background}:
+        lookup[label] = label_tissue[label]
+    tissue, tissue_stats = transfer_labels(
+        lookup[labels], source, target, background=label_tissue[background]
+    )
+    moved, stats = transfer_labels_within_tissues(
+        labels, source, target, tissue, label_tissue, background
+    )
+    if stats["without_label"]:
+        raise RuntimeError(f"{stats['without_label']} voxels without a label of their tissue")
+    return moved, {
+        "tissue_ties": tissue_stats["ties"],
+        "tissue_unresolved": tissue_stats["unresolved"],
+        "ties": stats["ties"],
+        "unresolved": stats["unresolved"],
+        "other_tissue_largest": stats["other_tissue_largest"],
+    }
 
 
 def _cubic_winner(labels, base, fraction, linear_values, linear_top, background):
@@ -453,9 +334,8 @@ def _cubic_winner(labels, base, fraction, linear_values, linear_top, background)
     return winner, unresolved
 
 
-# Tissue of every aseg label inside the brain (FreeSurferColorLUT numbers). Cortex
-# comes from ribbon.mgz (see brain_labels); CSF outside the brain (24) is left to the
-# extracerebral backend.
+# Tissue of every aseg label inside the brain (FreeSurferColorLUT numbers). The CSF
+# outside the brain (24) is left to SAMSEG.
 ASEG_TISSUE = {
     **dict.fromkeys((2, 41), "white"),  # cerebral white matter
     **dict.fromkeys((3, 42), "gray"),  # cerebral cortex
@@ -473,13 +353,58 @@ ASEG_TISSUE = {
     85: "white",  # optic chiasm
     **dict.fromkeys((251, 252, 253, 254, 255), "white"),  # corpus callosum
 }
-CORTEX_LABELS = {"lh": 3, "rh": 42}
-RIBBON_CORTEX = {3: 3, 42: 42}
-RIBBON_WHITE = {2: 2, 41: 41}
 EXTRACEREBRAL_CSF = 24
+# Cortex labels of ribbon.mgz, the same numbers as aseg's (left 3, right 42).
+RIBBON_CORTEX = (3, 42)
 
-# Tissue of every label of SAMSEG's default atlas; "brain" is left to aseg and ribbon,
-# "unknown" is air inside the head and background outside it.
+
+def cortex_from_ribbon(aseg: np.ndarray, ribbon: np.ndarray) -> tuple[np.ndarray, int]:
+    """aseg with ribbon.mgz's cortex where aseg says CSF outside the brain (24).
+
+    Those voxels take the ribbon's cortex label of their hemisphere (3 or 42); every
+    other voxel keeps its aseg label. Both volumes lie on the conformed grid.
+
+    Returns:
+        The label volume (dtype of ``aseg``) and the number of voxels changed.
+    """
+    aseg = np.asarray(aseg)
+    ribbon = np.asarray(ribbon)
+    if aseg.shape != ribbon.shape:
+        raise ValueError(f"aseg {aseg.shape} and ribbon {ribbon.shape} differ in shape.")
+    changed = (aseg == EXTRACEREBRAL_CSF) & np.isin(ribbon, RIBBON_CORTEX)
+    return np.where(changed, ribbon, aseg).astype(aseg.dtype), int(changed.sum())
+
+
+# Medial-wall code of each hemisphere's cortex label (annotation index 0 of the atlas).
+MEDIAL_WALL_CODE = {3: 1000, 42: 2000}
+
+
+def medial_wall_cortex(cortex_input: np.ndarray, labels: np.ndarray) -> tuple[np.ndarray, dict]:
+    """Labels of ``mri_surf2volseg`` with the medial-wall code of the hemisphere
+    (1000, 2000) where its input says cortex (3, 42) and its output 0.
+
+    Args:
+        cortex_input: The ``--i`` volume of ``mri_surf2volseg``.
+        labels: Its output, on the same grid.
+
+    Returns:
+        The label volume (dtype of ``labels``) and the voxels changed per code.
+    """
+    cortex_input = np.asarray(cortex_input)
+    labels = np.asarray(labels)
+    if cortex_input.shape != labels.shape:
+        raise ValueError(f"input {cortex_input.shape} and labels {labels.shape} differ in shape.")
+    out = labels.copy()
+    changed = {}
+    for cortex, code in MEDIAL_WALL_CODE.items():
+        voxels = (cortex_input == cortex) & (labels == 0)
+        out[voxels] = code
+        changed[code] = int(voxels.sum())
+    return out, changed
+
+
+# Tissue of every label of SAMSEG's default atlas; "brain" is left to the labelled
+# volume, "unknown" is air inside the head and background outside it.
 SAMSEG_TISSUE = {
     0: "unknown",
     **dict.fromkeys(
@@ -530,10 +455,10 @@ SAMSEG_CHARM_COMBINED_TISSUE = {
 }
 
 # Label table of each SAMSEG atlas and its folder under $FREESURFER_HOME/average/samseg
-# (None: run_samseg's default).
+# (default: the folder run_samseg takes without --atlas).
 SAMSEG_ATLASES = {
     "charm-combined": (SAMSEG_CHARM_COMBINED_TISSUE, "samseg+cc+pons+verm+charm+wmcrowns"),
-    "default": (SAMSEG_TISSUE, None),
+    "default": (SAMSEG_TISSUE, "20Subjects_smoothing2_down2_smoothingForAffine2"),
 }
 
 TISSUE_CODE = {name: code for code, name in enumerate(TISSUES, start=1)}
@@ -574,38 +499,29 @@ def label_tissue_codes(labels: Iterable[int], cortex: Iterable[int]) -> dict[int
     return codes
 
 
-def brain_labels(aseg: np.ndarray, ribbon: np.ndarray) -> tuple[np.ndarray, dict[str, int]]:
-    """aseg with the cerebral cortex taken from ribbon.mgz (same conformed grid).
+# Tissue code of the labels without a tissue (0, 24) in the move onto the input grid.
+OUTSIDE_BRAIN = len(TISSUES) + 1
 
-    aseg's CSF outside the brain (24) becomes unlabelled. Ribbon cortex voxels
-    become aseg's cortex label of their hemisphere. aseg cortex voxels outside the
-    ribbon cortex become cerebral white matter where ribbon says white matter, and
-    unlabelled (outside the brain) elsewhere.
 
-    Returns:
-        The label volume and the number of voxels each rule changed.
+def transfer_tissue_codes(labels: Iterable[int], cortex: Iterable[int]) -> dict[int, int]:
+    """:func:`label_tissue_codes` with 0 and 24 as one class ``OUTSIDE_BRAIN``."""
+    codes = label_tissue_codes(labels, cortex)
+    return codes | dict.fromkeys((0, EXTRACEREBRAL_CSF), OUTSIDE_BRAIN)
+
+
+def brain_tissue(labels: np.ndarray, cortex: Iterable[int]) -> np.ndarray:
+    """Tissue code (uint8, 0 outside the brain) of every voxel of a labelled volume.
+
+    Args:
+        labels: ``aseg`` labels with the atlas parcels (``mri_surf2volseg``).
+        cortex: The parcel codes, all gray matter.
     """
-    labels = np.asarray(aseg).astype(np.int32)
-    ribbon = np.asarray(ribbon)
-    stats = {}
-    extracerebral_csf = labels == EXTRACEREBRAL_CSF
-    stats["extracerebral_csf_to_outside"] = int(
-        np.sum(extracerebral_csf & ~np.isin(ribbon, list(RIBBON_CORTEX)))
-    )
-    labels[extracerebral_csf] = 0
-    aseg_cortex = np.isin(labels, list(CORTEX_LABELS.values()))
-    ribbon_cortex = np.isin(ribbon, list(RIBBON_CORTEX))
-    stats["ribbon_cortex_not_aseg_cortex"] = int(np.sum(ribbon_cortex & ~aseg_cortex))
-    to_white = aseg_cortex & ~ribbon_cortex & np.isin(ribbon, list(RIBBON_WHITE))
-    to_outside = aseg_cortex & ~ribbon_cortex & ~np.isin(ribbon, list(RIBBON_WHITE))
-    stats["aseg_cortex_to_white"] = int(to_white.sum())
-    stats["aseg_cortex_to_outside"] = int(to_outside.sum())
-    for ribbon_label, cortex_label in RIBBON_CORTEX.items():
-        labels[ribbon == ribbon_label] = cortex_label
-    for ribbon_label, white_label in RIBBON_WHITE.items():
-        labels[to_white & (ribbon == ribbon_label)] = white_label
-    labels[to_outside] = 0
-    return labels, stats
+    labels = np.asarray(labels).astype(np.int64)
+    present = np.unique(labels)
+    lookup = np.zeros(int(present.max()) + 1, dtype=np.uint8)
+    for label, code in label_tissue_codes(present.tolist(), cortex).items():
+        lookup[label] = code
+    return lookup[labels]
 
 
 def largest_component(mask: np.ndarray) -> np.ndarray:
@@ -639,16 +555,16 @@ def tissue_volume(
     fill_slices: bool = True,
     samseg_table: Mapping[int, str] = SAMSEG_CHARM_COMBINED_TISSUE,
 ) -> tuple[np.ndarray, dict]:
-    """One tissue code per voxel (0 background, 1.. as TISSUES) on the output grid.
+    """One tissue code per voxel (0 background, 1.. as TISSUES) on the input grid.
 
-    Inside the brain mask (every labelled voxel of ``brain``) aseg and ribbon
-    decide; outside it SAMSEG decides, its brain labels becoming CSF. The head
-    mask is SAMSEG's non-background together with the brain mask, its largest
+    Inside the brain mask (every voxel with a tissue in ``brain``) the labelled
+    volume decides; outside it SAMSEG decides, its brain labels becoming CSF. The
+    head mask is SAMSEG's non-background together with the brain mask, its largest
     component, holes filled; SAMSEG's unknown voxels inside it are air.
 
     Args:
-        brain: :func:`brain_labels` transferred to the output grid.
-        samseg: SAMSEG's ``seg.mgz`` on the output grid.
+        brain: Tissue codes of the labelled volume (:func:`brain_tissue`).
+        samseg: SAMSEG's ``seg.mgz`` on the same grid.
         fill_slices: Also fill the holes of every slice (see :func:`fill_holes`).
         samseg_table: Tissue of every label of the SAMSEG atlas that made
             ``samseg`` (a table of :data:`SAMSEG_ATLASES`).
@@ -657,8 +573,7 @@ def tissue_volume(
         The tissue code volume (uint8) and counts of the rules.
     """
     brain_mask = brain != 0
-    codes = np.zeros(brain.shape, dtype=np.uint8)
-    codes[brain_mask] = _codes(brain[brain_mask], ASEG_TISSUE, TISSUE_CODE, "aseg")
+    codes = np.where(brain_mask, brain, 0).astype(np.uint8)
 
     samseg_codes = {**TISSUE_CODE, "brain": 254, "unknown": 255}
     extracerebral = _codes(samseg, samseg_table, samseg_codes, "SAMSEG")

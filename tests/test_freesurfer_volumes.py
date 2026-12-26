@@ -1,6 +1,5 @@
-"""Output grid, label transfer and tissue masks."""
+"""Label transfer and tissue masks."""
 
-import nibabel as nib
 import numpy as np
 import pytest
 
@@ -8,40 +7,26 @@ from mrisegmentation.freesurfer import volumes
 from mrisegmentation.freesurfer.volumes import Grid
 
 
-def oblique_grid():
-    rotation = nib.eulerangles.euler2mat(0.05, -0.03, 0.02)
-    linear = rotation @ np.diag([0.48, 0.48, 1.0])
-    affine = np.eye(4)
-    affine[:3, :3] = linear
-    affine[:3, 3] = [-120.0, -110.0, -40.0]
-    return Grid((512, 512, 160), affine)
+def test_brain_tissue_of_parcels_aseg_and_outside():
+    """Analytic oracle: parcels and cortex gray, 41 white, 4 CSF, 0 and 24 outside."""
+    labels = np.array([[[0, 24, 3, 41, 4, 1005, 2003, 17]]])
+    brain = volumes.brain_tissue(labels, cortex=[1005, 2003])
+    code = volumes.TISSUE_CODE
+    expected = [0, 0, code["gray"], code["white"], code["csf"], code["gray"], code["gray"]]
+    np.testing.assert_array_equal(brain.ravel(), [*expected, code["gray"]])
+    assert brain.dtype == np.uint8
+    with pytest.raises(ValueError, match="without a tissue: \\[1999\\]"):
+        volumes.brain_tissue(np.array([2, 1999]), cortex=[1005])
 
 
-def test_output_grid_of_1mm_grid_is_the_grid():
-    native = Grid(
-        (181, 217, 181), np.array([[1.0, 0, 0, -90], [0, 1, 0, -126], [0, 0, 1, -72], [0, 0, 0, 1]])
-    )
-    assert volumes.output_grid(native) is native
-
-
-def test_output_grid_of_oblique_grid():
-    """Analytic: unit spacing, native cosines, native centre, field of view covered."""
-    native = oblique_grid()
-    grid = volumes.output_grid(native)
-    spacing = np.linalg.norm(grid.affine[:3, :3], axis=0)
-    np.testing.assert_allclose(spacing, 1.0, atol=1e-12)
-    cosines = native.affine[:3, :3] / np.linalg.norm(native.affine[:3, :3], axis=0)
-    np.testing.assert_allclose(grid.affine[:3, :3], cosines, atol=1e-12)
-    assert grid.shape == (246, 246, 160)
-    np.testing.assert_allclose(
-        grid.world((np.array(grid.shape) - 1) / 2), native.world((np.array(native.shape) - 1) / 2)
-    )
-    corners = np.array(
-        [[i, j, k] for i in (-0.5, 511.5) for j in (-0.5, 511.5) for k in (-0.5, 159.5)]
-    )
-    inside = np.linalg.solve(grid.affine, np.c_[native.world(corners), np.ones(8)].T).T[:, :3]
-    assert np.all(inside >= -0.5 - 1e-9)
-    assert np.all(inside <= np.array(grid.shape) - 0.5 + 1e-9)
+def test_grid_same_as():
+    affine = np.diag([1.0, 1.0, 1.0, 1.0])
+    grid = Grid((4, 5, 6), affine)
+    assert grid.same_as(Grid((4, 5, 6), affine + 1e-6))
+    assert not grid.same_as(Grid((4, 5, 7), affine))
+    shifted = affine.copy()
+    shifted[0, 3] = 0.5
+    assert not grid.same_as(Grid((4, 5, 6), shifted))
 
 
 def nested_spheres(grid, centre, radii):
@@ -153,27 +138,34 @@ def test_transfer_independent_of_summation_order(monkeypatch):
     assert stats == stats_reversed
 
 
-def test_erase_boxes_counts_voxel_centres():
-    grid = Grid((10, 10, 10), np.eye(4))
-    data = np.ones(grid.shape, np.float32)
-    changed = volumes.erase_boxes(data, grid, [{"x": [2, 4], "y": [0, 0], "z": [8.5, 9]}])
-    assert changed == [3 * 1 * 1]
-    assert data.sum() == 1000 - 3
-    with pytest.raises(ValueError, match="no voxel centre"):
-        volumes.erase_boxes(data, grid, [{"x": [20, 30], "y": [0, 1], "z": [0, 1]}])
+@pytest.mark.parametrize("edge", ["first", "last"])
+@pytest.mark.parametrize("distance, edge_kept", [(5e-4, True), (0.4, True), (0.6, False)])
+def test_transfer_edge_slices(edge, distance, edge_kept):
+    """Slices of labels 1..4 along k. A target grid moved by ``distance`` voxels along k
+    puts its first or last slice that far outside the source: up to half a voxel it
+    takes the source's edge slice, beyond it the background."""
+    source = Grid((4, 4, 4), np.eye(4))
+    labels = np.broadcast_to(np.arange(1, 5, dtype=np.int16), (4, 4, 4)).copy()
+    affine = np.eye(4)
+    affine[2, 3] = -distance if edge == "first" else distance
+    moved, stats = volumes.transfer_labels(labels, source, Grid((4, 4, 4), affine))
+    k = 0 if edge == "first" else 3
+    expected = labels[0, 0, k] if edge_kept else 0
+    assert np.all(moved[..., k] == expected)
+    assert stats["ties"] == 0
 
 
-def test_brain_labels_cortex_from_ribbon():
-    aseg = np.array([3, 3, 3, 2, 17, 0, 24, 24])
-    ribbon = np.array([3, 2, 0, 3, 3, 42, 0, 42])
-    labels, stats = volumes.brain_labels(aseg, ribbon)
-    np.testing.assert_array_equal(labels, [3, 2, 0, 3, 3, 42, 0, 42])
-    assert stats == {
-        "extracerebral_csf_to_outside": 1,
-        "ribbon_cortex_not_aseg_cortex": 4,
-        "aseg_cortex_to_white": 1,
-        "aseg_cortex_to_outside": 1,
-    }
+def test_cortex_from_ribbon_only_over_extracerebral_csf():
+    """Hand-built: ribbon cortex (3, 42) replaces aseg 24 only; aseg's other labels,
+    and 24 where the ribbon says white matter or nothing, stay."""
+    aseg = np.array([[[24, 24, 24, 24, 2, 17, 3, 0]]], np.int32)
+    ribbon = np.array([[[3, 42, 2, 0, 3, 42, 0, 3]]], np.uint8)
+    labels, changed = volumes.cortex_from_ribbon(aseg, ribbon)
+    np.testing.assert_array_equal(labels.ravel(), [3, 42, 24, 24, 2, 17, 3, 0])
+    assert labels.dtype == np.int32
+    assert changed == 2
+    with pytest.raises(ValueError, match="differ in shape"):
+        volumes.cortex_from_ribbon(aseg, ribbon[..., :4])
 
 
 def test_tissue_volume_precedence_air_and_head():
@@ -193,9 +185,10 @@ def test_tissue_volume_precedence_air_and_head():
     samseg[1:3, 1:3, 1:3] = 258
     tunnel = (np.abs(world[..., 0]) < 1) & (np.abs(world[..., 1] - 15.5) < 1)
     samseg[tunnel & (radius < 18)] = 0
-    brain = np.zeros(shape, np.int32)
-    brain[radius < 10] = 41
-    brain[radius < 6] = 2
+    labels = np.zeros(shape, np.int32)
+    labels[radius < 10] = 41
+    labels[radius < 6] = 2
+    brain = volumes.brain_tissue(labels, cortex=[])
     codes, stats = volumes.tissue_volume(brain, samseg, samseg_table=volumes.SAMSEG_TISSUE)
     code = volumes.TISSUE_CODE
     assert np.all(codes[radius < 6] == code["white"])
@@ -207,10 +200,6 @@ def test_tissue_volume_precedence_air_and_head():
     assert stats["samseg_extracerebral_inside_brain_mask"]["csf"] == int(
         np.sum((radius < 10) & (radius >= 9))
     )
-    with pytest.raises(ValueError, match="aseg: labels without a tissue: \\[24\\]"):
-        volumes.tissue_volume(
-            np.where(brain == 41, 24, brain), samseg, samseg_table=volumes.SAMSEG_TISSUE
-        )
     with pytest.raises(ValueError, match="SAMSEG: labels without a tissue"):
         volumes.tissue_volume(
             brain, np.where(samseg == 258, 999, samseg), samseg_table=volumes.SAMSEG_TISSUE
@@ -285,8 +274,8 @@ def test_tissue_volume_with_charm_combined_table():
     samseg[vein] = 914
     artery = (radius >= 9.5) & (radius < 10.5) & (np.abs(world[..., 0]) < 1) & (world[..., 2] < 0)
     samseg[artery] = 902
-    brain = np.zeros(shape, np.int32)
-    brain[radius < 9] = 41
+    brain = np.zeros(shape, np.uint8)
+    brain[radius < 9] = volumes.TISSUE_CODE["white"]
     codes, stats = volumes.tissue_volume(brain, samseg)
     explicit, _ = volumes.tissue_volume(
         brain, samseg, samseg_table=volumes.SAMSEG_CHARM_COMBINED_TISSUE
@@ -311,21 +300,22 @@ def test_atlas_names_of_the_command_line():
     assert tuple(volumes.SAMSEG_ATLASES) == SAMSEG_ATLAS_NAMES
 
 
-@pytest.mark.parametrize("edge", ["first", "last"])
-@pytest.mark.parametrize("distance, edge_kept", [(5e-4, True), (2e-3, False)])
-def test_resample_keeps_edge_slices_within_tolerance(edge, distance, edge_kept):
-    """Slices of constant value 1..4 along k (analytic values). A target grid moved by
-    ``distance`` voxels along k puts its first or last slice that far outside the
-    source: within EDGE_TOLERANCE it samples the source's edge slice, beyond it the
-    outside (zero)."""
-    source = volumes.Grid((4, 4, 4), np.eye(4))
-    data = np.broadcast_to(np.arange(1.0, 5.0), (4, 4, 4))
-    affine = np.eye(4)
-    affine[2, 3] = -distance if edge == "first" else distance
-    out = volumes.resample_image(data, source, volumes.Grid((4, 4, 4), affine))
-    k = 0 if edge == "first" else 3
-    expected = data[0, 0, k] if edge_kept else 0.0
-    assert np.allclose(out[..., k], expected, rtol=0, atol=1e-6)
+def test_label_tissue_codes():
+    codes = volumes.label_tissue_codes([0, 2, 17, 24, 1005, 2003], cortex=[1005, 2003])
+    gray, white = volumes.TISSUE_CODE["gray"], volumes.TISSUE_CODE["white"]
+    assert codes == {2: white, 17: gray, 1005: gray, 2003: gray}
+    with pytest.raises(ValueError, match="without a tissue"):
+        volumes.label_tissue_codes([2, 99], cortex=[])
+
+
+def test_medial_wall_cortex_only_where_mri_surf2volseg_wrote_zero():
+    cortex_input = np.array([3, 3, 42, 42, 24, 2, 0])
+    labels = np.array([1005, 0, 0, 2003, 0, 2, 0])
+    out, changed = volumes.medial_wall_cortex(cortex_input, labels)
+    np.testing.assert_array_equal(out, [1005, 1000, 2000, 2003, 0, 2, 0])
+    assert changed == {1000: 1, 2000: 1}
+    with pytest.raises(ValueError, match="differ in shape"):
+        volumes.medial_wall_cortex(cortex_input, labels[:3])
 
 
 def shifted_grid(shape, shift):
@@ -381,74 +371,69 @@ def test_transfer_within_tissues_takes_the_largest_label_of_the_voxel_tissue():
     assert stats["without_label"] == 1
 
 
-def test_label_tissue_codes():
-    codes = volumes.label_tissue_codes([0, 2, 17, 24, 1005, 2003], cortex=[1005, 2003])
-    gray, white = volumes.TISSUE_CODE["gray"], volumes.TISSUE_CODE["white"]
-    assert codes == {2: white, 17: gray, 1005: gray, 2003: gray}
-    with pytest.raises(ValueError, match="without a tissue"):
-        volumes.label_tissue_codes([2, 99], cortex=[])
+def test_tissue_first_white_label_against_several_parcels():
+    """Analytic oracle: a target voxel 0.4 voxels from source voxel (0, 0, 0) on each
+    axis. Slab i = 0 is cortex split into four parcels (weights 0.216, 0.144, 0.144,
+    0.096; together 0.6), slab i = 1 white matter (0.4). The label vote gives white;
+    the tissue vote gives gray, as against one cortex label, and the largest parcel."""
+    labels = np.full((2, 2, 2), 2, np.int32)
+    labels[0] = [[1001, 1002], [1003, 1004]]
+    source = shifted_grid(labels.shape, (0, 0, 0))
+    target = shifted_grid((1, 1, 1), (0.4, 0.4, 0.4))
+    parcels = [1001, 1002, 1003, 1004]
+    assert volumes.transfer_labels(labels, source, target)[0].item() == 2
+    one_label = np.where(np.isin(labels, parcels), 3, labels)
+    assert volumes.transfer_labels(one_label, source, target)[0].item() == 3
+    label_tissue = volumes.transfer_tissue_codes([0, 2, *parcels], parcels)
+    out, stats = volumes.transfer_tissue_then_label(labels, source, target, label_tissue)
+    assert out.item() == 1001
+    assert stats["other_tissue_largest"] == 1
+    assert stats["ties"] == stats["tissue_ties"] == 0
 
 
-def brute_force_fill(labels, tissue, spacing):
-    out = labels.copy()
-    ijk = np.indices(labels.shape).reshape(3, -1).T
-    flat_labels, flat_tissue = labels.ravel(), tissue.ravel()
-    for voxel in np.flatnonzero((flat_tissue != 0) & (flat_labels == 0)):
-        same = np.flatnonzero((flat_tissue == flat_tissue[voxel]) & (flat_labels != 0))
-        squared = np.sum(((ijk[same] - ijk[voxel]) * spacing) ** 2, axis=1)
-        out.ravel()[voxel] = flat_labels[same[np.argmin(squared)]]
-    return out
-
-
-@pytest.mark.parametrize("spacing", [(1.0, 1.0, 1.0), (0.7, 1.3, 2.9)])
-def test_fill_from_nearest_of_tissue_equals_brute_force(spacing):
-    """Independent computation: a brute-force nearest search over every labelled voxel
-    of the same tissue (np.argmin takes the first in C order on ties)."""
-    rng = np.random.default_rng(11)
-    shape = (9, 8, 7)
-    tissue = rng.integers(0, 3, size=shape).astype(np.uint8)
-    labels = np.where(tissue == 1, rng.integers(10, 15, size=shape), 0)
-    labels = np.where(tissue == 2, rng.integers(20, 25, size=shape), labels).astype(np.int32)
-    labels[rng.random(shape) < 0.6] = 0
-    expected = brute_force_fill(labels, tissue, np.asarray(spacing))
-    out, filled = volumes.fill_from_nearest_of_tissue(labels, tissue, spacing)
-    np.testing.assert_array_equal(out, expected)
-    assert filled == int(np.sum((tissue != 0) & (labels == 0)))
-    assert not np.any((tissue != 0) & (out == 0))
-    assert np.all(out[tissue == 0] == 0)
-    assert set(np.unique(out[tissue == 1])) <= set(range(10, 15))
-
-
-def test_fill_from_nearest_of_tissue_tie_goes_to_first_in_c_order():
-    """Analytic oracle: the empty voxel (1, 1, 1) is 1 mm from (0, 1, 1) and (1, 1, 2)
-    and from (2, 1, 1); the first of them in C order, (0, 1, 1), gives its label.
-    A labelled voxel of another tissue nearer by is never used."""
-    labels = np.zeros((3, 3, 3), np.int32)
-    tissue = np.zeros((3, 3, 3), np.uint8)
-    for ijk, label in (((2, 1, 1), 5), ((1, 1, 2), 6), ((0, 1, 1), 7)):
-        labels[ijk], tissue[ijk] = label, 1
-    tissue[1, 1, 1] = 1
-    labels[1, 2, 1], tissue[1, 2, 1] = 9, 2
-    out, filled = volumes.fill_from_nearest_of_tissue(labels, tissue, (1.0, 1.0, 1.0))
-    assert filled == 1
-    assert out[1, 1, 1] == 7
-    out, _ = volumes.fill_from_nearest_of_tissue(labels, tissue, (1.0, 1.0, 0.5))
-    assert out[1, 1, 1] == 6
-
-
-def test_fill_from_nearest_of_tissue_without_a_labelled_voxel():
-    labels = np.zeros((2, 2, 2), np.int32)
-    tissue = np.ones((2, 2, 2), np.uint8)
-    with pytest.raises(ValueError, match="no labelled voxel"):
-        volumes.fill_from_nearest_of_tissue(labels, tissue, (1.0, 1.0, 1.0))
-
-
-def test_grid_spacing_of_oblique_affine():
-    """Analytic oracle: a rotation keeps the column norms 0.5, 1 and 2."""
-    angle = np.deg2rad(30)
-    rotation = np.array(
-        [[np.cos(angle), -np.sin(angle), 0], [np.sin(angle), np.cos(angle), 0], [0, 0, 1]]
-    )
+def two_atlases_phantom():
+    """aseg-like labels at random, the cortex split into parcels by two random atlases,
+    and a target grid rotated and shifted against the source."""
+    rng = np.random.default_rng(5)
+    aseg = rng.choice([0, 24, 2, 41, 3, 42, 4, 17], size=(16, 15, 14)).astype(np.int32)
+    atlases = []
+    for seed, count in ((6, 5), (7, 3)):
+        split = np.random.default_rng(seed).integers(0, count, size=aseg.shape)
+        labels = np.where(aseg == 3, 1000 + split, np.where(aseg == 42, 2000 + split, aseg))
+        cortex = [*range(1000, 1000 + count), *range(2000, 2000 + count)]
+        atlases.append((labels.astype(np.int32), cortex))
+    angle = np.deg2rad(7)
     affine = np.eye(4)
-    affine[:3, :3] = rotation @ np.diag([0.5, 1.0, 2.0])
-    assert np.allclose(Grid((2, 2, 2), affine).spacing, (0.5, 1.0, 2.0))
+    affine[:2, :2] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+    affine[:3, 3] = (1.5, 0.5, 0.5)
+    return aseg, atlases, shifted_grid(aseg.shape, (0, 0, 0)), Grid((13, 12, 12), affine)
+
+
+def test_tissue_first_masks_do_not_depend_on_the_atlas():
+    """Two atlases that differ only in how the cortex is split give the same tissue of
+    every voxel and the same masks, equal to those of the unsplit aseg; the label vote
+    alone does not."""
+    aseg, atlases, source, target = two_atlases_phantom()
+    samseg = np.full(target.shape, 24, np.int32)
+    masks, label_vote = [], []
+    for labels, cortex in [(aseg, []), *atlases]:
+        label_tissue = volumes.transfer_tissue_codes(np.unique(labels).tolist(), cortex)
+        moved, stats = volumes.transfer_tissue_then_label(labels, source, target, label_tissue)
+        brain = volumes.brain_tissue(moved, cortex)
+        masks.append(volumes.tissue_volume(brain, samseg, samseg_table=volumes.SAMSEG_TISSUE)[0])
+        label_vote.append(
+            volumes.brain_tissue(volumes.transfer_labels(labels, source, target)[0], cortex)
+        )
+        assert stats["tissue_ties"] > 0
+    np.testing.assert_array_equal(masks[1], masks[0])
+    np.testing.assert_array_equal(masks[2], masks[0])
+    assert np.any(label_vote[1] != label_vote[2])
+
+
+def test_tissue_first_needs_a_tissue_for_every_label():
+    labels = np.array([[[0, 2], [3, 99]]], np.int32)
+    grid = shifted_grid(labels.shape, (0, 0, 0))
+    with pytest.raises(ValueError, match="without a tissue code: \\[99\\]"):
+        volumes.transfer_tissue_then_label(labels, grid, grid, {0: 7, 2: 6, 3: 5})
+    with pytest.raises(ValueError, match="reserved"):
+        volumes.transfer_tissue_then_label(labels, grid, grid, {0: 0, 2: 6, 3: 5, 99: 5})
