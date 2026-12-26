@@ -186,8 +186,10 @@ def mount_spec(path):
 def run(image, command):
     """Shell line that runs ``command`` (bash, Snakemake placeholders allowed) in an image.
 
-    The log of the rule is written on the host. With engine none the command runs
-    in the local environment, the package from src/ of a local checkout.
+    The log of the rule is written on the host. Docker starts the command in the
+    results folder, because recon-all needs a starting folder that its user can
+    enter. With engine none the command runs in the local environment, the package
+    from src/ of a local checkout.
     """
     c = config["container"]
     engine = c["engine"]
@@ -215,7 +217,8 @@ def run(image, command):
         envs = " ".join(f"-e {k}={v}" for k, v in env)
         return (
             f"mkdir -p {' '.join(shlex.quote(m) for m in mounts if m != LICENSE)} && "
-            f"docker run --rm {user_flag} {volumes} {envs} {extra} {c['images'][image]} "
+            f"docker run --rm -w {shlex.quote(RESULTS_DIR)} {user_flag} {volumes} {envs} "
+            f"{extra} {c['images'][image]} "
             f"{inner} > {{log}} 2>&1"
         )
     if engine == "apptainer":
