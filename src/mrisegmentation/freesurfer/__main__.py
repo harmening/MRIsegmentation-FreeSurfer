@@ -1,8 +1,8 @@
 """Command-line interface of the FreeSurfer path: one subcommand per step.
 
 Every step reads files and writes files. None calls a FreeSurfer program: the
-steps read the outputs of ``recon-all``, SAMSEG, ``mri_surf2surf``,
-``mri_surf2volseg`` and ``mri_warp_convert`` with nibabel.
+steps read the outputs of ``recon-all``, SAMSEG, ``mri_surf2surf`` and
+``mri_surf2volseg`` with nibabel.
 """
 
 import argparse
@@ -219,22 +219,15 @@ def run_deformations(args: argparse.Namespace) -> None:
     head = np.zeros(grid.shape, dtype=bool)
     for tissue in volumes.TISSUES:
         head |= np.asarray(nib.load(mask_path(args.masks_dir, tissue)).dataobj) > 0
-    if args.registration == "synthmorph":
-        if not (args.warp and args.inverse_warp):
-            raise SystemExit("synthmorph needs --warp and --inverse-warp")
-        to_mni152, to_native = mni.synthmorph_maps(args.warp, args.inverse_warp)
-    else:
-        if not args.subject_dir:
-            raise SystemExit("talairach needs --subject-dir")
-        xfm = Path(args.subject_dir) / "mri" / "transforms" / "talairach.xfm"
-        to_mni152, to_native = mni.talairach_maps(xfm)
+    xfm = Path(args.subject_dir) / "mri" / "transforms" / "talairach.xfm"
+    to_mni152, to_native = mni.talairach_maps(xfm)
     y, iy = mni.deformation_fields(to_mni152, to_native, head, grid)
     nib.save(y, args.y_out)
     nib.save(iy, args.iy_out)
     print(
         json.dumps(
             {
-                "registration": args.registration,
+                "registration": mni.REGISTRATION,
                 "y_shape": list(y.shape),
                 "y_affine": y.affine.tolist(),
             }
@@ -263,16 +256,15 @@ def run_segmentation_json(args: argparse.Namespace) -> None:
             "freesurfer": freesurfer_version(stamp),
             "samseg_atlas": volumes.SAMSEG_ATLASES[args.samseg_atlas][1],
         },
-        "mni_registration": args.mni_registration,
-        "template_space": mni.TEMPLATE_SPACES[args.mni_registration],
+        "resample_mm": args.resample_mm,
+        "mni_registration": mni.REGISTRATION,
+        "template_space": mni.TEMPLATE_SPACE,
     }
     Path(args.out).write_text(json.dumps(content, indent=1) + "\n")
     print(json.dumps(content))
 
 
 def build_parser() -> argparse.ArgumentParser:
-    from mrisegmentation.freesurfer.mni import REGISTRATIONS
-
     parser = argparse.ArgumentParser(
         prog="mrisegmentation-freesurfer",
         description="Head model files on the grid of the input T1 from FreeSurfer's outputs.",
@@ -369,23 +361,25 @@ def build_parser() -> argparse.ArgumentParser:
     parcels.set_defaults(func=run_parcels)
 
     deform = steps.add_parser("deformations", help="y_ and iy_ (SPM format) to and from MNI152")
-    deform.add_argument("--registration", choices=REGISTRATIONS, default="talairach")
     deform.add_argument(
-        "--warp", help="synthmorph: forward warp as RAS displacement (mri_warp_convert --outras)"
+        "--subject-dir", required=True, help="FreeSurfer subject directory (talairach.xfm)"
     )
-    deform.add_argument("--inverse-warp", help="synthmorph: inverse warp as RAS displacement")
-    deform.add_argument("--subject-dir", help="talairach: FreeSurfer subject directory")
     deform.add_argument("--masks-dir", required=True, help="folder of mask_<tissue>.nii")
     deform.add_argument("--y-out", required=True, help="y_ field (MNI152 to native)")
     deform.add_argument("--iy-out", required=True, help="iy_ field (native to MNI152)")
     deform.set_defaults(func=run_deformations)
 
     record = steps.add_parser(
-        "segmentation-json", help="segmentation.json: pipeline, versions, MNI152 registration"
+        "segmentation-json",
+        help="segmentation.json: pipeline, versions, resampling, MNI152 registration",
     )
     record.add_argument("--subject-dir", required=True, help="FreeSurfer subject directory")
     record.add_argument("--samseg-atlas", choices=SAMSEG_ATLAS_NAMES, default="charm-combined")
-    record.add_argument("--mni-registration", choices=REGISTRATIONS, default="talairach")
+    record.add_argument(
+        "--resample-mm",
+        type=float,
+        help="voxel size (mm) the T1 was resampled to; left out: the input grid",
+    )
     record.add_argument("--out", required=True, help="segmentation.json")
     record.set_defaults(func=run_segmentation_json)
     return parser

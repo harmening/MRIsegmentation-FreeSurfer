@@ -5,7 +5,8 @@
 
 Input per sample: <results_dir>/<sample>/<sample>.nii (and T2_<sample>.nii with
 t2: true). Output: <results_dir>/<sample>/segmentation/, every volume on the grid of
-the input T1; intermediate files in <results_dir>/<sample>/freesurfer/. Keys left
+the input T1, or of its resampled copy with resample_mm; intermediate files in
+<results_dir>/<sample>/freesurfer/. Keys left
 out of the given config take the values of config/config.yaml.
 """
 

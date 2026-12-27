@@ -22,10 +22,10 @@ container:
   engine: docker
   images:
     freesurfer: freesurfer/freesurfer:8.2.0
-    package: ghcr.io/harmening/mrisegmentation-freesurfer:v0.2.0
+    package: ghcr.io/harmening/mrisegmentation-freesurfer:v0.3.0
   apptainer_images:
     freesurfer: docker://freesurfer/freesurfer:8.2.0
-    package: docker://ghcr.io/harmening/mrisegmentation-freesurfer:v0.2.0
+    package: docker://ghcr.io/harmening/mrisegmentation-freesurfer:v0.3.0
   # docker only: host (run as the calling user; with rootless Podman or Docker that
   # is root in the container), root, or "uid:gid"
   user: host
@@ -44,9 +44,11 @@ subjects_dir: subjects
 samseg_atlas: charm-combined
 # Threads of SAMSEG; with one thread its result is repeatable
 samseg_threads: 1
-# y_ and iy_: talairach (talairach.xfm, affine) | synthmorph (recon-all's SynthMorph
-# warp to MNI152 2009c, see README)
-mni_registration: talairach
+# null: SAMSEG and every output use the grid of the input T1. A number: the T1 is
+# first resampled to isotropic voxels of that size (mm) with its own axes, and that
+# grid is used (recon-all keeps the input T1). For scans finer than about 1 mm when
+# memory is short: resample_mm: 1
+resample_mm: null
 # FreeSurfer licence file, mounted into the FreeSurfer image; null: FS_LICENSE of the
 # environment (engine none)
 freesurfer_license: null

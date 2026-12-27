@@ -44,14 +44,26 @@ ATLAS = config["atlas"]
 # Annotation files of each atlas on fsaverage (``<hemisphere>.<name>``)
 ATLAS_FILE_NAMES = {"Schaefer17_600": "Schaefer2018_600Parcels_17Networks_order.annot"}
 ATLAS_FILE_NAME = ATLAS_FILE_NAMES[ATLAS]
-MNI_REGISTRATION = config["mni_registration"]
+RESAMPLE_MM = config["resample_mm"]
 THREADS = int(config["resources"]["threads"])
 MEM_MB = int(config["resources"]["mem_mb"])
 RECON_ALL_MEM_MB = 24000
 LICENSE = config["freesurfer_license"]
 LICENSE = os.path.abspath(LICENSE) if LICENSE else None
-if config["container"]["engine"] != "none" and LICENSE is None:
-    raise ValueError("freesurfer_license: the FreeSurfer image needs a licence file")
+if config["container"]["engine"] != "none":
+    if LICENSE is None:
+        raise ValueError("freesurfer_license: the FreeSurfer image needs a licence file")
+    if not os.path.isfile(LICENSE):
+        raise ValueError(f"freesurfer_license: no such file: {LICENSE}")
+for key, path in [
+    ("results_dir", RESULTS_DIR),
+    ("subjects_dir", SUBJECTS_DIR),
+    ("freesurfer_license", LICENSE),
+]:
+    if path is not None and re.search(r"\s", path):
+        raise ValueError(f"{key}: FreeSurfer's programs need a path without whitespace: {path!r}")
+if os.path.isfile(SUBJECTS_DIR):
+    raise ValueError(f"subjects_dir: a folder is needed, this is a file: {SUBJECTS_DIR}")
 
 
 def sample_regex(names):
@@ -82,18 +94,19 @@ VERSION_FILE = f"{SHARED_DIR}/freesurfer_version.txt"
 ATLAS_DIR = f"{SHARED_DIR}/atlas"
 COLOR_TABLE = f"{SHARED_DIR}/FreeSurferColorLUT.txt"
 RECON_ALL_DONE = f"{WORK_DIR}/recon_all.done"
+# SHA256 of the images a subject directory was made from, written by recon_all
+INPUT_RECORD = "scripts/headmodel_input_sha256.txt"
 SUBJECT_ANNOT = f"{WORK_DIR}/{{hemisphere}}.{ATLAS}.annot"
 ASEG_RIBBON_CORTEX = f"{WORK_DIR}/aseg_ribbon_cortex.mgz"
 SURF2VOLSEG = f"{WORK_DIR}/{ATLAS}+aseg_surf2volseg.mgz"
 LABELS_CONFORMED = f"{WORK_DIR}/{ATLAS}+aseg.mgz"
 LABELS = f"{WORK_DIR}/{ATLAS}+aseg.nii"
+# T1 resampled to RESAMPLE_MM, made by the rule resample
+T1_RESAMPLED = f"{WORK_DIR}/t1_resampled.nii"
+# T1 that SAMSEG segments and whose grid every output takes
+T1_SEGMENTED = T1_RESAMPLED if RESAMPLE_MM is not None else f"{SAMPLE_DIR}/{{sample}}.nii"
 SAMSEG = f"{WORK_DIR}/samseg/seg.mgz"
 CORTEX_SUBSET = f"{WORK_DIR}/cortex_subset.json"
-WARPS = {
-    "warp": f"{WORK_DIR}/mni152_warp_ras.nii.gz",
-    "inverse_warp": f"{WORK_DIR}/mni152_inverse_warp_ras.nii.gz",
-}
-SYNTHMORPH_DIR = "mri/transforms/synthmorph.1.0mm.1.0mm"
 
 
 def segmentation_files(sample):
@@ -120,6 +133,18 @@ def subject_dir(wildcards):
     return SUBJECT.format(sample=wildcards.sample)
 
 
+def input_record(wildcards, input):
+    """Shell expression of the line "t1 <SHA256> [t2 <SHA256>]" of the input images.
+
+    macOS has shasum but no sha256sum.
+    """
+    digest = "$( (sha256sum {0} 2>/dev/null || shasum -a 256 {0}) | cut -c 1-64)"
+    record = "t1 " + digest.format(input.t1)
+    if input.t2:
+        record += " t2 " + digest.format(input.t2[0])
+    return record
+
+
 # Folders of the SAMSEG atlases under $FREESURFER_HOME/average/samseg
 SAMSEG_ATLAS_DIRS = {"charm-combined": "samseg+cc+pons+verm+charm+wmcrowns", "default": None}
 
@@ -127,18 +152,6 @@ SAMSEG_ATLAS_DIRS = {"charm-combined": "samseg+cc+pons+verm+charm+wmcrowns", "de
 def samseg_atlas_argument():
     folder = SAMSEG_ATLAS_DIRS[config["samseg_atlas"]]
     return "" if folder is None else f" --atlas $FREESURFER_HOME/average/samseg/{folder}"
-
-
-def deformation_inputs(wildcards):
-    if MNI_REGISTRATION == "synthmorph":
-        return {name: path.format(sample=wildcards.sample) for name, path in WARPS.items()}
-    return {"recon": RECON_ALL_DONE.format(sample=wildcards.sample)}
-
-
-def deformation_arguments(wildcards, input):
-    if MNI_REGISTRATION == "synthmorph":
-        return f"--warp {input.warp} --inverse-warp {input.inverse_warp}"
-    return f"--subject-dir {subject_dir(wildcards)}"
 
 
 # ---------------------------------------------------------------------------

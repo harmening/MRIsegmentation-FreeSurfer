@@ -1,7 +1,9 @@
 # For dry runs only, from the repository root:
 #   snakemake -n --configfile .test/config/config.yaml
 # The input is a 4 x 4 x 4 image of zeros: it lets the DAG resolve but is no MRI
-# scan. Keys not given here come from config/config.yaml.
+# scan. .test/license.txt is an empty placeholder, not a FreeSurfer licence: it
+# only passes the check that the licence path is a file. Keys not given here come
+# from config/config.yaml.
 results_dir: .test/data
 subjects_dir: .test/subjects
 freesurfer_license: .test/license.txt

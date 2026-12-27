@@ -130,14 +130,16 @@ SEGMENTATION_SCHEMA = {
             "required": ["freesurfer", "samseg_atlas"],
             "additionalProperties": False,
         },
-        "mni_registration": {"enum": ["talairach", "synthmorph"]},
-        "template_space": {"enum": ["MNI152", "MNI152NLin2009cAsym"]},
+        "resample_mm": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "mni_registration": {"const": "talairach"},
+        "template_space": {"const": "MNI152"},
     },
     "required": [
         "format_version",
         "pipeline",
         "version",
         "tools",
+        "resample_mm",
         "mni_registration",
         "template_space",
     ],
@@ -145,9 +147,7 @@ SEGMENTATION_SCHEMA = {
 }
 
 
-@pytest.mark.parametrize(
-    "registration, space", [("synthmorph", "MNI152NLin2009cAsym"), ("talairach", "MNI152")]
-)
+@pytest.mark.parametrize("resample_mm", [None, 1.0])
 @pytest.mark.parametrize(
     "samseg_atlas, folder",
     [
@@ -155,7 +155,7 @@ SEGMENTATION_SCHEMA = {
         ("default", "20Subjects_smoothing2_down2_smoothingForAffine2"),
     ],
 )
-def test_segmentation_json(tmp_path, registration, space, samseg_atlas, folder):
+def test_segmentation_json(tmp_path, resample_mm, samseg_atlas, folder):
     from mrisegmentation import __version__
 
     (tmp_path / "sub01" / "scripts").mkdir(parents=True)
@@ -163,7 +163,9 @@ def test_segmentation_json(tmp_path, registration, space, samseg_atlas, folder):
     (tmp_path / "sub01" / "scripts" / "build-stamp.txt").write_text(stamp)
     out = tmp_path / "segmentation.json"
     argv = ["segmentation-json", "--subject-dir", str(tmp_path / "sub01"), "--out", str(out)]
-    argv += ["--samseg-atlas", samseg_atlas, "--mni-registration", registration]
+    argv += ["--samseg-atlas", samseg_atlas]
+    if resample_mm is not None:
+        argv += ["--resample-mm", str(resample_mm)]
     cli.main(argv)
     content = json.loads(out.read_text())
     jsonschema.validate(content, SEGMENTATION_SCHEMA)
@@ -172,8 +174,9 @@ def test_segmentation_json(tmp_path, registration, space, samseg_atlas, folder):
         "pipeline": "MRIsegmentation-FreeSurfer",
         "version": __version__,
         "tools": {"freesurfer": "8.2.0-20260314-d932c45", "samseg_atlas": folder},
-        "mni_registration": registration,
-        "template_space": space,
+        "resample_mm": resample_mm,
+        "mni_registration": "talairach",
+        "template_space": "MNI152",
     }
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({**content, "format_version": 2}, SEGMENTATION_SCHEMA)

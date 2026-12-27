@@ -83,13 +83,14 @@ properties:
     description: threads of SAMSEG; one gives a repeatable result
     type: integer
     minimum: 1
-  mni_registration:
-    description: y_ and iy_ from recon-all's SynthMorph warp or from talairach.xfm (affine)
-    enum: [synthmorph, talairach]
+  resample_mm:
+    description: isotropic voxel size (mm) the T1 is resampled to before SAMSEG; null keeps the input grid
+    type: [number, "null"]
+    exclusiveMinimum: 0
   freesurfer_license:
     description: FreeSurfer licence file; null takes FS_LICENSE of the environment (engine none)
     type: [string, "null"]
 required: [samples, results_dir, num_scalp_vertices, cortex_vertices, brain_surface, atlas,
-  container, resources, subjects_dir, samseg_atlas, samseg_threads, mni_registration,
+  container, resources, subjects_dir, samseg_atlas, samseg_threads, resample_mm,
   freesurfer_license]
 additionalProperties: false

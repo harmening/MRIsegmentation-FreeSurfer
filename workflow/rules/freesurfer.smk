@@ -25,8 +25,12 @@ rule version_check:
 rule recon_all:
     """FreeSurfer image: recon-all on the input T1 (with a T2: -T2 -T2pial).
 
-    A finished subject directory (scripts/recon-all.done) is used as it is; one
-    without that file is resumed; none is created from the T1.
+    Without a subject directory, recon-all starts from the T1 and the SHA256 of the
+    T1 (and T2) go to scripts/headmodel_input_sha256.txt in the new directory. A
+    subject directory whose record differs from the input images stops the job.
+    Otherwise a finished one (scripts/recon-all.done) is used as it is and an
+    unfinished one is resumed, also one without a record (e.g. copied there), whose
+    input the log says is unchecked.
     """
     input:
         t1=f"{SAMPLE_DIR}/{{sample}}.nii",
@@ -42,6 +46,7 @@ rule recon_all:
         f"{LOG_DIR}/recon_all.log",
     params:
         subject=subject_dir,
+        record=input_record,
         new_t2=lambda wildcards, input: f" -T2 {input.t2[0]} -T2pial" if input.t2 else "",
         resume_t2=lambda wildcards, input: " -T2pial" if input.t2 else "",
     threads: THREADS
@@ -51,25 +56,58 @@ rule recon_all:
         run(
             "freesurfer",
             "set -e; "
-            "if [ -e {params.subject}/scripts/recon-all.done ]; then "
-            "echo recon-all finished before: {params.subject} is used as it is; "
-            "elif [ -e {params.subject} ]; then "
+            f"s={{params.subject}}; r=$s/{INPUT_RECORD}; "
+            'record="{params.record}"; '
+            'if ! echo "$record" | grep -Eq "^t1 [0-9a-f]{{64}}( t2 [0-9a-f]{{64}})?$"; then '
+            "echo no SHA256 of the input images: the job needs sha256sum or shasum; "
+            "exit 1; fi; "
+            "if [ -e $s ] && [ ! -e $r ]; then "
+            f'echo "$s has no {INPUT_RECORD}: its input images are not checked"; '
+            'elif [ -e $s ] && [ "$(cat $r)" != "$record" ]; then '
+            'echo "$s was made from other input images: delete it or set another'
+            ' subjects_dir"; exit 1; fi; '
+            "if [ -e $s/scripts/recon-all.done ]; then "
+            "echo recon-all finished before: $s is used as it is; "
+            "elif [ -e $s ]; then "
             f"recon-all -sd {SUBJECTS_DIR} -s {{wildcards.sample}} -all{{params.resume_t2}}"
             " -parallel -openmp {threads}; "
             f"else recon-all -sd {SUBJECTS_DIR} -s {{wildcards.sample}} -i {{input.t1}}"
-            "{params.new_t2} -all -parallel -openmp {threads}; fi; "
+            "{params.new_t2} -all -parallel -openmp {threads} || failed=1; "
+            'if [ -d $s/scripts ]; then echo "$record" > $r; fi; '
+            '[ -z "$failed" ]; fi; '
             "date > {output}",
+        ) + " || (grep -av '^[[:space:]]*$' {log} | tail -n 3 >&2; exit 1)"
+
+
+rule resample:
+    """FreeSurfer image: the input T1 resampled to isotropic voxels of resample_mm
+    (trilinear), with the scan's own axes; the first voxel centre stays in place."""
+    input:
+        t1=f"{SAMPLE_DIR}/{{sample}}.nii",
+        version=VERSION_FILE,
+    output:
+        T1_RESAMPLED,
+    log:
+        f"{LOG_DIR}/resample.log",
+    params:
+        size=RESAMPLE_MM,
+    shell:
+        run(
+            "freesurfer",
+            "mri_convert --voxsize {params.size} {params.size} {params.size} -rt interpolate"
+            " {input.t1} {output}",
         )
 
 
 rule samseg:
-    """FreeSurfer image: SAMSEG on the input T1, with the atlas of samseg_atlas.
+    """FreeSurfer image: SAMSEG on the T1 (resampled with resample_mm), with the atlas
+    of samseg_atlas.
 
     The OpenMP and linear algebra thread counts are set to the rule's threads, so
     the segmentation does not depend on the executor's environment.
     """
     input:
-        t1=f"{SAMPLE_DIR}/{{sample}}.nii",
+        t1=T1_SEGMENTED,
         version=VERSION_FILE,
     output:
         SAMSEG,
@@ -118,7 +156,9 @@ rule atlas:
 rule surf2surf:
     """FreeSurfer image: the atlas annotation mapped from fsaverage onto the subject
     (each subject vertex takes the label of the nearest fsaverage vertex on the
-    registered spheres), written outside the subject directory."""
+    registered spheres), written outside the subject directory. A subjects folder
+    without fsaverage gets a link to $FREESURFER_HOME/subjects/fsaverage, as
+    recon-all -all makes it."""
     input:
         recon=RECON_ALL_DONE,
         annot=f"{ATLAS_DIR}/{{hemisphere}}.{ATLAS_FILE_NAME}",
@@ -130,9 +170,10 @@ rule surf2surf:
     shell:
         run(
             "freesurfer",
-            f"if [ ! -e {SUBJECTS_DIR}/fsaverage/surf/{{wildcards.hemisphere}}.sphere.reg ]; then"
-            f" echo fsaverage is missing in {SUBJECTS_DIR}: recon-all -all links it there; exit 1;"
-            " fi; "
+            f"f={SUBJECTS_DIR}/fsaverage; "
+            "[ -e $f ] || [ -L $f ] || ln -sn $FREESURFER_HOME/subjects/fsaverage $f; "
+            "if [ ! -e $f/surf/{wildcards.hemisphere}.sphere.reg ]; then"
+            " echo $f/surf/{wildcards.hemisphere}.sphere.reg is missing; exit 1; fi; "
             f"mri_surf2surf --sd {SUBJECTS_DIR} --srcsubject fsaverage"
             " --trgsubject {wildcards.sample} --hemi {wildcards.hemisphere}"
             " --sval-annot {input.annot} --tval {output}",
@@ -208,11 +249,11 @@ rule medial_wall:
 
 rule transfer:
     """Package image: the labelled volume moved from the conformed grid onto the grid
-    of the input T1, the tissue of each voxel first, then its label among the labels
+    of the segmented T1, the tissue of each voxel first, then its label among the labels
     of that tissue (trilinear votes, cubic B-spline vote at ties)."""
     input:
         labels=LABELS_CONFORMED,
-        t1=f"{SAMPLE_DIR}/{{sample}}.nii",
+        t1=T1_SEGMENTED,
         annots=rules.atlas.output,
     output:
         LABELS,
@@ -234,7 +275,7 @@ rule masks:
     """Package image: six tissue masks from the labelled volume and SAMSEG, and the
     labelled volume inside the gray and white masks with its colour table."""
     input:
-        t1=f"{SAMPLE_DIR}/{{sample}}.nii",
+        t1=T1_SEGMENTED,
         labels=LABELS,
         samseg=SAMSEG,
         annots=rules.atlas.output,
@@ -316,35 +357,11 @@ rule parcels:
         )
 
 
-rule mni152_warps:
-    """FreeSurfer image: recon-all's SynthMorph warps to MNI152 as RAS displacement fields."""
+rule deformations:
+    """Package image: SPM-format y_ and iy_ from talairach.xfm and FreeSurfer's
+    MNI305-to-MNI152 affine."""
     input:
         recon=RECON_ALL_DONE,
-        version=VERSION_FILE,
-    output:
-        warp=temp(WARPS["warp"]),
-        inverse_warp=temp(WARPS["inverse_warp"]),
-    log:
-        f"{LOG_DIR}/mni152_warps.log",
-    params:
-        warp=lambda wildcards: f"{subject_dir(wildcards)}/{SYNTHMORPH_DIR}/warp.to.mni152.1.0mm.1.0mm",
-    resources:
-        mem_mb=MEM_MB,
-    shell:
-        run(
-            "freesurfer",
-            "if [ ! -e {params.warp}.nii.gz ]; then"
-            " echo no SynthMorph warp {params.warp}.nii.gz: use mni_registration talairach;"
-            " exit 1; fi; "
-            "mri_warp_convert --infswarp {params.warp}.nii.gz --outras {output.warp} && "
-            "mri_warp_convert --infswarp {params.warp}.inv.nii.gz --outras {output.inverse_warp}",
-        )
-
-
-rule deformations:
-    """Package image: SPM-format y_ and iy_ of the registration mni_registration."""
-    input:
-        unpack(deformation_inputs),
         masks=[f"{SEG_DIR}/mask_{tissue}.nii" for tissue in TISSUES],
     output:
         y=f"{SEG_DIR}/y_{{sample}}.nii",
@@ -353,22 +370,21 @@ rule deformations:
         f"{LOG_DIR}/deformations.log",
     params:
         masks_dir=lambda wildcards, input: os.path.dirname(input.masks[0]),
-        registration=MNI_REGISTRATION,
-        sources=deformation_arguments,
+        subject=subject_dir,
     resources:
         mem_mb=MEM_MB,
     shell:
         run(
             "package",
-            f"{CLI} deformations --registration {{params.registration}} {{params.sources}}"
+            f"{CLI} deformations --subject-dir {{params.subject}}"
             " --masks-dir {params.masks_dir} --y-out {output.y} --iy-out {output.iy}",
         )
 
 
 rule segmentation_json:
     """Package image: segmentation.json (format version, pipeline and its version,
-    FreeSurfer version of the subject directory, SAMSEG atlas, MNI152 registration
-    and template space)."""
+    FreeSurfer version of the subject directory, SAMSEG atlas, resampling, MNI152
+    registration and template space)."""
     input:
         recon=RECON_ALL_DONE,
     output:
@@ -378,10 +394,10 @@ rule segmentation_json:
     params:
         subject=subject_dir,
         samseg_atlas=config["samseg_atlas"],
+        resample=f" --resample-mm {RESAMPLE_MM}" if RESAMPLE_MM is not None else "",
     shell:
         run(
             "package",
             f"{CLI} segmentation-json --subject-dir {{params.subject}}"
-            " --samseg-atlas {params.samseg_atlas}"
-            f" --mni-registration {MNI_REGISTRATION} --out {{output}}",
+            " --samseg-atlas {params.samseg_atlas}{params.resample} --out {output}",
         )

@@ -1,17 +1,9 @@
 """MNI152 coordinates of a FreeSurfer subject as SPM-format deformation fields.
 
-Two registrations of recon-all can give them:
-
-- ``synthmorph``: the nonlinear SynthMorph registration of recon-all 8 to the
-  MNI152 2009c asymmetric template (``mri/transforms/synthmorph.1.0mm.1.0mm/``),
-  converted by ``mri_warp_convert --outras`` into two RAS displacement fields: the
-  forward warp on the template grid (scanner RAS minus MNI152 position) and the
-  inverse warp on the conformed grid (MNI152 minus scanner RAS position);
-- ``talairach``: the affine ``talairach.xfm`` (scanner RAS to MNI305) followed by
-  FreeSurfer's fixed affine from MNI305 to MNI152.
-
-Both are written as two fields in SPM's format, 5-D (X, Y, Z, 1, 3), each voxel
-holding a world position in mm:
+The registration is recon-all's affine ``talairach.xfm`` (scanner RAS to MNI305)
+followed by FreeSurfer's fixed affine from MNI305 to MNI152. It is written as two
+fields in SPM's format, 5-D (X, Y, Z, 1, 3), each voxel holding a world position
+in mm:
 
 - ``iy_`` on the grid of the input T1, holding MNI152 positions;
 - ``y_`` on an MNI152 grid around the head, holding scanner RAS positions.
@@ -21,7 +13,6 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
-from scipy import ndimage
 
 from mrisegmentation.freesurfer.volumes import BLOCK, Grid, grid_indices
 
@@ -36,9 +27,9 @@ MNI305_TO_MNI152 = np.array(
 )
 # Margin around the head of the MNI152 grid of y_, mm.
 MNI_GRID_MARGIN_MM = 10.0
-REGISTRATIONS = ("synthmorph", "talairach")
-# Template space of each registration, as written to segmentation.json.
-TEMPLATE_SPACES = {"synthmorph": "MNI152NLin2009cAsym", "talairach": "MNI152"}
+# Registration and template space, as written to segmentation.json.
+REGISTRATION = "talairach"
+TEMPLATE_SPACE = "MNI152"
 
 
 def read_xfm(path: str | Path) -> np.ndarray:
@@ -68,31 +59,6 @@ class Affine:
 
     def __call__(self, world: np.ndarray) -> np.ndarray:
         return world @ self.matrix[:3, :3].T + self.matrix[:3, 3]
-
-
-class Displacement:
-    """A RAS displacement field (``mri_warp_convert --outras``) as a map of positions.
-
-    A position x goes to x + d(x), with d interpolated trilinearly; outside the
-    field's grid the displacement of the nearest edge voxel is used.
-    """
-
-    def __init__(self, image: nib.spatialimages.SpatialImage):
-        if image.shape[3:] not in ((1, 3), (3,)):
-            raise ValueError(f"not a displacement field of three components: {image.shape}")
-        self.data = np.asarray(image.dataobj, dtype=np.float32).reshape(*image.shape[:3], 3)
-        self.world_to_ijk = np.linalg.inv(np.asarray(image.affine, float))
-
-    def __call__(self, world: np.ndarray) -> np.ndarray:
-        ijk = world @ self.world_to_ijk[:3, :3].T + self.world_to_ijk[:3, 3]
-        displacement = np.stack(
-            [
-                ndimage.map_coordinates(self.data[..., c], ijk.T, order=1, mode="nearest")
-                for c in range(3)
-            ],
-            axis=1,
-        )
-        return world + displacement
 
 
 def mni152_grid(mni_points: np.ndarray, spacing: float = 1.0) -> Grid:
@@ -157,13 +123,3 @@ def talairach_maps(talairach_xfm: str | Path) -> tuple[Affine, Affine]:
     """Maps to and from MNI152 of ``talairach.xfm`` and the MNI305-to-MNI152 affine."""
     to_mni152 = scanner_to_mni152(talairach_xfm)
     return Affine(to_mni152), Affine(np.linalg.inv(to_mni152))
-
-
-def synthmorph_maps(forward: str | Path, inverse: str | Path) -> tuple[Displacement, Displacement]:
-    """Maps to and from MNI152 of the SynthMorph warps as RAS displacement fields.
-
-    Args:
-        forward: Field on the template grid, MNI152 to scanner RAS.
-        inverse: Field on the conformed grid, scanner RAS to MNI152.
-    """
-    return Displacement(nib.load(inverse)), Displacement(nib.load(forward))

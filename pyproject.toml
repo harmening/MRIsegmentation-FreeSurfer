@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mrisegmentation"
-version = "0.2.0"
+version = "0.3.0"
 description = "Head model files from MRI segmentations"
 readme = "README.md"
 requires-python = ">=3.11"
